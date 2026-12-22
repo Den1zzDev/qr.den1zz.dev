@@ -44,6 +44,7 @@ if [ -z "$blood" ]; then
 fi
 
 "$blood" --version
+"$blood" pkg fetch
 out="packages/qr-frontend/dist"
 
 mkdir -p "$out"
