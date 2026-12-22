@@ -4,14 +4,53 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$root"
 
-blood="${BLOOD:-blood}"
+export PATH="$HOME/.blood/bin:$HOME/.local/blood:$PATH"
+blood="${BLOOD:-}"
+if [ -z "$blood" ]; then
+  if command -v blood >/dev/null 2>&1; then
+    blood="$(command -v blood)"
+  elif [ -x "$HOME/.local/blood/blood" ]; then
+    blood="$HOME/.local/blood/blood"
+  else
+    ver="0.0.19"
+    platform="$(uname -sm)"
+    case "$platform" in
+      "Darwin arm64") host="macos-arm64" ;;
+      "Linux x86_64") host="linux-x86_64" ;;
+      "Linux aarch64") host="linux-arm64" ;;
+      *) echo "error: no prebuilt blood ${ver} for ${platform}" >&2; exit 1 ;;
+    esac
+    dir="$HOME/.local/blood"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/blood.XXXXXX")"
+    cleanup() { rm -rf "$tmp"; }
+    trap cleanup EXIT
+    archive="blood-${ver}-${host}.tar.gz"
+    base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+    echo "==> Downloading Blood ${ver} (${host})..."
+    curl -fsSL "$base/$archive" -o "$tmp/$archive"
+    curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+    (
+      cd "$tmp"
+      grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+      if command -v sha256sum >/dev/null 2>&1; then sha256sum -c archive.sha256
+      else shasum -a 256 -c archive.sha256; fi
+    )
+    mkdir -p "$tmp/install" "$HOME/.local"
+    tar -xzf "$tmp/$archive" -C "$tmp/install"
+    rm -rf "$dir"
+    mv "$tmp/install" "$dir"
+    blood="$dir/blood"
+  fi
+fi
+
+"$blood" --version
 out="packages/qr-frontend/dist"
 
 mkdir -p "$out"
 "$blood" build qr-frontend --emit cdylib --release --opt s --lto thin --target wasm32-unknown-unknown -o "$out/app.wasm"
 cp -R packages/qr-frontend/web/. "$out/"
 
-# Minify JS assets using esbuild (or bun fallback).
+# Minify JS assets using bun (or esbuild fallback).
 if command -v bun >/dev/null 2>&1; then
   bun build "$out/app.js" --minify --target=browser --outfile="$out/app.js.min"
   mv "$out/app.js.min" "$out/app.js"
@@ -29,7 +68,6 @@ out = sys.argv[1]
 css_path = os.path.join(out, "style.css")
 html_path = os.path.join(out, "index.html")
 css = open(css_path, "r", encoding="utf-8").read()
-# Safe CSS minification: strip comments and collapse redundant whitespace.
 css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
 css = re.sub(r"\s+", " ", css)
 css = re.sub(r"\s*([{};:,>~])\s*", r"\1", css)
