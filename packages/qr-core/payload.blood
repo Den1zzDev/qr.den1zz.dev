@@ -1,0 +1,809 @@
+/// Payload builders that produce scannable payload strings.
+///
+/// Optimized Blood implementation:
+/// - Zero-allocation tracking parameter detection (length switch + inline ASCII fold)
+/// - Single-pass fused inspect_url_query
+/// - SIMD find_stop_nibble run-copy escaping for Wi-Fi and vCard payloads
+/// - Zero-temp-allocation RFC 3986 percent-encoding and float coordinate formatting
+/// - Single std.bytes.Bytes buffer per sanitize() with zero-copy into_str
+namespace qr.core
+
+/// Cryptocurrency supported by the payment payload builder.
+@derive(Eq, Copy)
+pub enum CryptoCurrency {
+    Bitcoin,
+    Ethereum,
+    Solana,
+    Monero,
+    Litecoin,
+}
+
+pub const CRYPTO_ALL: [qr.core.CryptoCurrency; 5] = [
+    .Bitcoin, .Ethereum, .Solana, .Monero, .Litecoin,
+]
+
+pub fn CryptoCurrency.label(c: qr.core.CryptoCurrency) -> str {
+    match c {
+        .Bitcoin => "Bitcoin (BTC)",
+        .Ethereum => "Ethereum (ETH)",
+        .Solana => "Solana (SOL)",
+        .Monero => "Monero (XMR)",
+        .Litecoin => "Litecoin (LTC)",
+    }
+}
+
+pub fn CryptoCurrency.scheme(c: qr.core.CryptoCurrency) -> str {
+    match c {
+        .Bitcoin => "bitcoin",
+        .Ethereum => "ethereum",
+        .Solana => "solana",
+        .Monero => "monero",
+        .Litecoin => "litecoin",
+    }
+}
+
+pub fn CryptoCurrency.ticker(c: qr.core.CryptoCurrency) -> str {
+    match c {
+        .Bitcoin => "BTC",
+        .Ethereum => "ETH",
+        .Solana => "SOL",
+        .Monero => "XMR",
+        .Litecoin => "LTC",
+    }
+}
+
+/// Wi-Fi authentication scheme.
+@derive(Eq, Copy)
+pub enum WifiAuth {
+    Wpa,
+    Wep,
+    Nopass,
+}
+
+pub fn WifiAuth.label(a: qr.core.WifiAuth) -> str {
+    match a {
+        .Wpa => "WPA / WPA2 / WPA3",
+        .Wep => "WEP (Legacy)",
+        .Nopass => "None (Open)",
+    }
+}
+
+/// A payload that can be encoded in a QR code.
+pub enum Payload {
+    Url { url: str, strip_tracking: bool = false }
+    Text { text: str }
+    Wifi { ssid: str, password: str, auth_type: qr.core.WifiAuth = .Wpa, hidden: bool = false }
+    VCard {
+        first_name: str = "",
+        last_name: str = "",
+        phone: str = "",
+        email: str = "",
+        organization: str = "",
+        title: str = "",
+        url: str = "",
+        note: str = "",
+    }
+    Email { to: str = "", subject: str = "", body: str = "" }
+    Phone { number: str }
+    Geo { latitude: f64, longitude: f64, query: str = "" }
+    Crypto {
+        currency: qr.core.CryptoCurrency = .Bitcoin,
+        address: str,
+        amount: str = "",
+        message: str = "",
+        label: str = "",
+    }
+}
+
+/// A payload string together with byte-count metadata.
+pub struct SanitizedPayload {
+    pub content: str,
+    pub raw_bytes: u64,
+    pub cleaned_bytes: u64,
+    pub stripped_params_count: u64,
+}
+
+/// Summary of the query parameters found in a URL.
+pub struct UrlQueryInfo {
+    pub has_query: bool,
+    pub total_param_count: u64,
+    pub tracking_param_count: u64,
+    pub stripped_tracking_url: str,
+    pub stripped_all_url: str,
+    pub original_len: u64,
+    pub tracking_cleaned_len: u64,
+    pub all_cleaned_len: u64,
+}
+
+/// A URL after optional removal of tracking parameters.
+pub struct CleanedUrl {
+    pub url: str,
+    pub removed_count: u64,
+}
+
+const HEX_UPPER_BYTES: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+
+// Nibble LUT matching exact Wi-Fi escape set: \ (5C), ; (3B), , (2C), : (3A), " (22).
+const WIFI_STOP_LO: [u8; 16] = [0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 2u8, 5u8, 0u8, 0u8, 0u8]
+const WIFI_STOP_HI: [u8; 16] = [0u8, 0u8, 20u8, 10u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+// Nibble LUT matching exact vCard escape set: \ (5C), ; (3B), , (2C), \n (0A), \r (0D).
+const VCARD_STOP_LO: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 2u8, 5u8, 16u8, 0u8, 0u8]
+const VCARD_STOP_HI: [u8; 16] = [24u8, 0u8, 4u8, 2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+// Lookup table for RFC 3986 unreserved characters [A-Za-z0-9\-._~].
+const RFC3986_UNRESERVED: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@inline
+priv fn ascii_eq_ci_bytes(bytes: [u8], lit: [u8]) -> bool {
+    if bytes.len() != lit.len() { return false }
+    for i in 0..lit.len() {
+        if std.text.ascii_lower(bytes[i]) != lit[i] { return false }
+    }
+    true
+}
+
+@inline
+priv fn starts_with_ci(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(bytes[i]) != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn is_tracking_param_bytes(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 2u64 { return false }
+    // Fast prefix checks first (utm_, pd_rd_, pf_rd_, at_, itm_).
+    let c0 = std.text.ascii_lower(bytes[0u64])
+    if c0 == 'u' && starts_with_ci(bytes, b"utm_") { return true }
+    if c0 == 'p' && (starts_with_ci(bytes, b"pd_rd_") || starts_with_ci(bytes, b"pf_rd_")) { return true }
+    if c0 == 'a' && starts_with_ci(bytes, b"at_") { return true }
+    if c0 == 'i' && starts_with_ci(bytes, b"itm_") { return true }
+
+    match n {
+        2u64 => ascii_eq_ci_bytes(bytes, b"si") || ascii_eq_ci_bytes(bytes, b"sr") || ascii_eq_ci_bytes(bytes, b"ei")
+        3u64 => ascii_eq_ci_bytes(bytes, b"_ga") || ascii_eq_ci_bytes(bytes, b"_gl") || ascii_eq_ci_bytes(bytes, b"ref") || ascii_eq_ci_bytes(bytes, b"tag") || ascii_eq_ci_bytes(bytes, b"spm") || ascii_eq_ci_bytes(bytes, b"scm") || ascii_eq_ci_bytes(bytes, b"qid") || ascii_eq_ci_bytes(bytes, b"ved") || ascii_eq_ci_bytes(bytes, b"usg")
+        4u64 => ascii_eq_ci_bytes(bytes, b"ref_") || ascii_eq_ci_bytes(bytes, b"rdid")
+        5u64 => ascii_eq_ci_bytes(bytes, b"gclid") || ascii_eq_ci_bytes(bytes, b"dclid") || ascii_eq_ci_bytes(bytes, b"_hsmi")
+        6u64 => ascii_eq_ci_bytes(bytes, b"fbclid") || ascii_eq_ci_bytes(bytes, b"gbraid") || ascii_eq_ci_bytes(bytes, b"wbraid") || ascii_eq_ci_bytes(bytes, b"mc_cid") || ascii_eq_ci_bytes(bytes, b"mc_eid") || ascii_eq_ci_bytes(bytes, b"twclid") || ascii_eq_ci_bytes(bytes, b"source") || ascii_eq_ci_bytes(bytes, b"igshid") || ascii_eq_ci_bytes(bytes, b"ysclid") || ascii_eq_ci_bytes(bytes, b"sc_cid") || ascii_eq_ci_bytes(bytes, b"ttclid") || ascii_eq_ci_bytes(bytes, b"_hsenc") || ascii_eq_ci_bytes(bytes, b"dchild") || ascii_eq_ci_bytes(bytes, b"utm_id")
+        7u64 => ascii_eq_ci_bytes(bytes, b"msclkid") || ascii_eq_ci_bytes(bytes, b"ref_src") || ascii_eq_ci_bytes(bytes, b"ref_url") || ascii_eq_ci_bytes(bytes, b"vero_id") || ascii_eq_ci_bytes(bytes, b"feature")
+        9u64 => ascii_eq_ci_bytes(bytes, b"source_id") || ascii_eq_ci_bytes(bytes, b"vero_conv")
+        10u64 => ascii_eq_ci_bytes(bytes, b"utm_source")
+        13u64 => ascii_eq_ci_bytes(bytes, b"hsctatracking")
+        16u64 => ascii_eq_ci_bytes(bytes, b"nr_email_referer")
+        _ => false
+    }
+}
+
+pub fn is_tracking_param(name: str) -> bool {
+    let bytes: [u8] = name
+    is_tracking_param_bytes(bytes)
+}
+
+@inline
+priv fn trim_bytes_bounds(bytes: [u8]) -> (u64, u64) {
+    let start: u64 = 0u64
+    let end = bytes.len()
+    while start < end && bytes[start] <= ' ' { start += 1u64 }
+    while end > start && bytes[end - 1u64] <= ' ' { end -= 1u64 }
+    (start, end)
+}
+
+pub fn strip_all_query(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    let q = std.bytes.find_byte(bytes, 0u64, bytes.len(), '?')
+    if q >= bytes.len() { return trimmed.clone() }
+    let hash = std.bytes.find_byte(bytes, q, bytes.len(), '#')
+    if hash < bytes.len() {
+        let out = std.bytes.Bytes.with_capacity(q + (bytes.len() - hash))
+        out.push_bytes(bytes[0u64..q])
+        out.push_bytes(bytes[hash..bytes.len()])
+        std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => trimmed.clone() }
+    } else {
+        trimmed[0u64..q].clone()
+    }
+}
+
+/// Removes known tracking parameters from `raw`.
+pub fn strip_tracking_query(raw: str) -> qr.core.CleanedUrl {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    let len = bytes.len()
+    let q = std.bytes.find_byte(bytes, 0u64, len, '?')
+    if q >= len {
+        return CleanedUrl { url: trimmed.clone(), removed_count: 0u64 }
+    }
+    let hash = std.bytes.find_byte(bytes, q + 1u64, len, '#')
+    let removed: u64 = 0u64
+    let kept_count: u64 = 0u64
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(bytes[0u64..q])
+
+    let start = q + 1u64
+    while start <= hash {
+        let amp = std.bytes.find_byte(bytes, start, hash, '&')
+        if amp > start {
+            let eq = std.bytes.find_byte(bytes, start, amp, '=')
+            if is_tracking_param_bytes(bytes[start..eq]) {
+                removed += 1u64
+            } else {
+                out.push_byte(if kept_count == 0u64 { '?' } else { '&' })
+                out.push_bytes(bytes[start..amp])
+                kept_count += 1u64
+            }
+        }
+        if amp >= hash { break }
+        start = amp + 1u64
+    }
+
+    if removed == 0u64 {
+        return CleanedUrl { url: trimmed.clone(), removed_count: 0u64 }
+    }
+    if hash < len {
+        out.push_bytes(bytes[hash..len])
+    }
+    let url = std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => trimmed.clone() }
+    CleanedUrl { url, removed_count: removed }
+}
+
+/// Single-pass inspection of the query parameters of `raw`.
+pub fn inspect_url_query(raw: str) -> Option<qr.core.UrlQueryInfo> {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    let len = bytes.len()
+    let q = std.bytes.find_byte(bytes, 0u64, len, '?')
+    if q >= len { return .None }
+    let hash = std.bytes.find_byte(bytes, q + 1u64, len, '#')
+    if hash <= q + 1u64 { return .None }
+
+    let total: u64 = 0u64
+    let removed: u64 = 0u64
+    let kept_count: u64 = 0u64
+    let track_out = std.bytes.Bytes.with_capacity(len)
+    track_out.push_bytes(bytes[0u64..q])
+
+    let start = q + 1u64
+    while start <= hash {
+        let amp = std.bytes.find_byte(bytes, start, hash, '&')
+        if amp > start {
+            total += 1u64
+            let eq = std.bytes.find_byte(bytes, start, amp, '=')
+            if is_tracking_param_bytes(bytes[start..eq]) {
+                removed += 1u64
+            } else {
+                track_out.push_byte(if kept_count == 0u64 { '?' } else { '&' })
+                track_out.push_bytes(bytes[start..amp])
+                kept_count += 1u64
+            }
+        }
+        if amp >= hash { break }
+        start = amp + 1u64
+    }
+    if total == 0u64 { return .None }
+
+    let stripped_tracking_url = if removed == 0u64 {
+        trimmed.clone()
+    } else {
+        if hash < len {
+            track_out.push_bytes(bytes[hash..len])
+        }
+        std.bytes.Bytes.into_str(move track_out) catch { std.Malformed { .. } => trimmed.clone() }
+    }
+
+    let stripped_all_url = if hash < len {
+        let all_out = std.bytes.Bytes.with_capacity(q + (len - hash))
+        all_out.push_bytes(bytes[0u64..q])
+        all_out.push_bytes(bytes[hash..len])
+        std.bytes.Bytes.into_str(move all_out) catch { std.Malformed { .. } => trimmed.clone() }
+    } else {
+        trimmed[0u64..q].clone()
+    }
+
+    let tracking_cleaned_len = stripped_tracking_url.len()
+    let all_cleaned_len = stripped_all_url.len()
+    .Some(UrlQueryInfo {
+        has_query: true,
+        total_param_count: total,
+        tracking_param_count: removed,
+        stripped_tracking_url,
+        stripped_all_url,
+        original_len: len,
+        tracking_cleaned_len,
+        all_cleaned_len,
+    })
+}
+
+/// Trims a user-entered URL and adds `https://` when no scheme is present.
+pub fn clean_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.contains("://") {
+        trimmed.clone()
+    } else {
+        let out = std.bytes.Bytes.with_capacity(8u64 + trimmed.len())
+        out.push_bytes(b"https://")
+        out.push_str(trimmed)
+        std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => trimmed.clone() }
+    }
+}
+
+priv fn push_percent_encoded_bytes(mut out: std.bytes.Bytes, src: [u8]) {
+    let n = src.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b = src[i]
+        if RFC3986_UNRESERVED[b.to_u64()] != 0u8 {
+            i += 1u64
+            continue
+        }
+        if i > run_start {
+            out.push_bytes(src[run_start..i])
+        }
+        out.push_byte('%')
+        out.push_byte(HEX_UPPER_BYTES[(b >> 4u8).to_u64()])
+        out.push_byte(HEX_UPPER_BYTES[(b & 15u8).to_u64()])
+        i += 1u64
+        run_start = i
+    }
+    if n > run_start {
+        out.push_bytes(src[run_start..n])
+    }
+}
+
+/// Appends the RFC 3986 percent-encoded form of `input` to `out`.
+pub fn append_percent_encoded_rfc3986(mut out: str, input: str) {
+    let src: [u8] = input
+    let n = src.len()
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b = src[i]
+        if RFC3986_UNRESERVED[b.to_u64()] != 0u8 {
+            i += 1u64
+            continue
+        }
+        if i > run_start {
+            out.push(input[run_start..i])
+        }
+        let hi = HEX_UPPER_BYTES[(b >> 4u8).to_u64()]
+        let lo = HEX_UPPER_BYTES[(b & 15u8).to_u64()]
+        out.push("%")
+        if hi < 128u8 { std.text.push_byte(mut out, hi) }
+        if lo < 128u8 { std.text.push_byte(mut out, lo) }
+        i += 1u64
+        run_start = i
+    }
+    if n > run_start {
+        out.push(input[run_start..n])
+    }
+}
+
+/// Normalises a cryptocurrency amount without floating-point arithmetic.
+pub fn normalize_crypto_amount(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let bytes: [u8] = trimmed
+    let len = bytes.len()
+    if len == 0u64 { return .None }
+    if bytes[0u64] == '-' || bytes[0u64] == '+' { return .None }
+
+    let dot = std.bytes.find_byte(bytes, 0u64, len, '.')
+    for i in 0..dot {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+    }
+    let has_dot = dot < len
+    if has_dot {
+        for i in (dot + 1u64)..len {
+            let b = bytes[i]
+            if b < '0' || b > '9' { return .None }
+        }
+    }
+
+    let int_start: u64 = 0u64
+    while int_start + 1u64 < dot && bytes[int_start] == '0' {
+        int_start += 1u64
+    }
+    let frac_end = if has_dot {
+        let end = len
+        while end > dot + 1u64 && bytes[end - 1u64] == '0' { end -= 1u64 }
+        end
+    } else {
+        dot
+    }
+    let has_frac = has_dot && frac_end > dot + 1u64
+    if !has_frac {
+        if dot == 0u64 { return .Some("0") }
+        return .Some(trimmed[int_start..dot].clone())
+    }
+    let int_len = if dot == 0u64 { 1u64 } else { dot - int_start }
+    let frac_len = frac_end - (dot + 1u64)
+    let out = std.bytes.Bytes.with_capacity(int_len + 1u64 + frac_len)
+    if dot == 0u64 {
+        out.push_byte('0')
+    } else {
+        out.push_bytes(bytes[int_start..dot])
+    }
+    out.push_byte('.')
+    out.push_bytes(bytes[dot + 1u64..frac_end])
+    .Some(std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "0" })
+}
+
+priv fn push_escaped_wifi_bytes(mut out: std.bytes.Bytes, src: [u8]) {
+    let n = src.len()
+    let at: u64 = 0u64
+    while at < n {
+        let hit = std.bytes.find_stop_nibble(src, at, n, WIFI_STOP_LO, WIFI_STOP_HI)
+        if hit > at {
+            out.push_bytes(src[at..hit])
+        }
+        if hit >= n { break }
+        out.push_byte('\\')
+        out.push_byte(src[hit])
+        at = hit + 1u64
+    }
+}
+
+pub fn append_escaped_wifi(mut out: str, value: str) {
+    let src: [u8] = value
+    let n = src.len()
+    let at: u64 = 0u64
+    while at < n {
+        let hit = std.bytes.find_stop_nibble(src, at, n, WIFI_STOP_LO, WIFI_STOP_HI)
+        if hit > at {
+            out.push(value[at..hit])
+        }
+        if hit >= n { break }
+        out.push("\\")
+        out.push(value[hit..hit + 1u64])
+        at = hit + 1u64
+    }
+}
+
+pub fn escape_wifi_value(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
+    let src: [u8] = value
+    push_escaped_wifi_bytes(mut out, src)
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+}
+
+priv fn push_escaped_vcard_bytes(mut out: std.bytes.Bytes, src: [u8]) {
+    let n = src.len()
+    let at: u64 = 0u64
+    while at < n {
+        let hit = std.bytes.find_stop_nibble(src, at, n, VCARD_STOP_LO, VCARD_STOP_HI)
+        if hit > at {
+            out.push_bytes(src[at..hit])
+        }
+        if hit >= n { break }
+        let b = src[hit]
+        match b {
+            '\\' => out.push_bytes(b"\\\\")
+            ';' => out.push_bytes(b"\\;")
+            ',' => out.push_bytes(b"\\,")
+            '\n' => out.push_bytes(b"\\n")
+            '\r' => ()
+            _ => out.push_byte(b)
+        }
+        at = hit + 1u64
+    }
+}
+
+pub fn append_escaped_vcard(mut out: str, value: str) {
+    let src: [u8] = value
+    let n = src.len()
+    let at: u64 = 0u64
+    while at < n {
+        let hit = std.bytes.find_stop_nibble(src, at, n, VCARD_STOP_LO, VCARD_STOP_HI)
+        if hit > at {
+            out.push(value[at..hit])
+        }
+        if hit >= n { break }
+        match src[hit] {
+            '\\' => out.push("\\\\")
+            ';' => out.push("\\;")
+            ',' => out.push("\\,")
+            '\n' => out.push("\\n")
+            '\r' => ()
+            _ => out.push(value[hit..hit + 1u64])
+        }
+        at = hit + 1u64
+    }
+}
+
+pub fn escape_vcard_value(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
+    let src: [u8] = value
+    push_escaped_vcard_bytes(mut out, src)
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+}
+
+priv fn append_clean_coordinate(mut out: std.bytes.Bytes, coordinate: f64) {
+    if !std.f64.is_finite(coordinate) {
+        out.push_byte('0')
+        return
+    }
+    let tmp = ""
+    std.text.push_f64_trimmed(mut tmp, coordinate, 6u8)
+    out.push_str(tmp)
+}
+
+priv fn from_content(move content: str) -> qr.core.SanitizedPayload {
+    let n = content.len()
+    SanitizedPayload { content, raw_bytes: n, cleaned_bytes: n, stripped_params_count: 0u64 }
+}
+
+priv fn empty_payload() -> qr.core.SanitizedPayload {
+    SanitizedPayload { content: "", raw_bytes: 0u64, cleaned_bytes: 0u64, stripped_params_count: 0u64 }
+}
+
+pub fn Payload.sanitize(p: qr.core.Payload) -> qr.core.SanitizedPayload {
+    match p {
+        .Url { url, strip_tracking } => {
+            let trimmed = url.trim()
+            let raw_bytes = trimmed.len()
+            let cleaned_url = clean_url(trimmed)
+            let cleaned = if strip_tracking {
+                strip_tracking_query(cleaned_url)
+            } else {
+                CleanedUrl { url: cleaned_url, removed_count: 0u64 }
+            }
+            let cleaned_bytes = cleaned.url.len()
+            SanitizedPayload {
+                content: cleaned.url,
+                raw_bytes,
+                cleaned_bytes,
+                stripped_params_count: cleaned.removed_count,
+            }
+        }
+        .Text { text } => {
+            let content = text.trim()
+            let n = content.len()
+            SanitizedPayload { content: content.clone(), raw_bytes: n, cleaned_bytes: n, stripped_params_count: 0u64 }
+        }
+        .Wifi { ssid, password, auth_type, hidden } => {
+            let ssid = ssid.trim()
+            if ssid.is_empty() { return empty_payload() }
+            let auth: [u8] = match auth_type {
+                .Wpa => b"WPA",
+                .Wep => b"WEP",
+                .Nopass => b"nopass",
+            }
+            let password = password.trim()
+            let out = std.bytes.Bytes.with_capacity(28u64 + ssid.len() + password.len())
+            out.push_bytes(b"WIFI:S:")
+            let ssid_b: [u8] = ssid
+            push_escaped_wifi_bytes(mut out, ssid_b)
+            out.push_bytes(b";T:")
+            out.push_bytes(auth)
+            out.push_byte(';')
+            if auth_type != WifiAuth.Nopass && !password.is_empty() {
+                out.push_bytes(b"P:")
+                let pw_b: [u8] = password
+                push_escaped_wifi_bytes(mut out, pw_b)
+                out.push_byte(';')
+            }
+            if hidden { out.push_bytes(b"H:true;") }
+            out.push_byte(';')
+            let content = std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+            from_content(move content)
+        }
+        .VCard { first_name, last_name, phone, email, organization, title, url, note } => {
+            let first_name = first_name.trim()
+            let last_name = last_name.trim()
+            let phone = phone.trim()
+            let email = email.trim()
+            let organization = organization.trim()
+            let title = title.trim()
+            let url = url.trim()
+            let note = note.trim()
+            if first_name.is_empty() && last_name.is_empty() && phone.is_empty()
+                && email.is_empty() && organization.is_empty() && title.is_empty()
+                && url.is_empty() && note.is_empty()
+            {
+                return empty_payload()
+            }
+            let est = 96u64 + first_name.len() * 2u64 + last_name.len() * 2u64 + phone.len()
+                + email.len() + organization.len() + title.len() + url.len() + note.len()
+            let out = std.bytes.Bytes.with_capacity(est)
+            out.push_bytes(b"BEGIN:VCARD\nVERSION:3.0\n")
+            if !first_name.is_empty() || !last_name.is_empty() {
+                let first_b: [u8] = first_name
+                let last_b: [u8] = last_name
+                out.push_bytes(b"FN:")
+                if first_name.is_empty() {
+                    push_escaped_vcard_bytes(mut out, last_b)
+                } else {
+                    push_escaped_vcard_bytes(mut out, first_b)
+                    if !last_name.is_empty() {
+                        out.push_byte(' ')
+                        push_escaped_vcard_bytes(mut out, last_b)
+                    }
+                }
+                out.push_bytes(b"\nN:")
+                push_escaped_vcard_bytes(mut out, last_b)
+                out.push_byte(';')
+                push_escaped_vcard_bytes(mut out, first_b)
+                out.push_bytes(b";;;\n")
+            }
+            if !phone.is_empty() {
+                out.push_bytes(b"TEL;TYPE=CELL:")
+                let b: [u8] = phone
+                push_escaped_vcard_bytes(mut out, b)
+                out.push_byte('\n')
+            }
+            if !email.is_empty() {
+                out.push_bytes(b"EMAIL:")
+                let b: [u8] = email
+                push_escaped_vcard_bytes(mut out, b)
+                out.push_byte('\n')
+            }
+            if !organization.is_empty() {
+                out.push_bytes(b"ORG:")
+                let b: [u8] = organization
+                push_escaped_vcard_bytes(mut out, b)
+                out.push_byte('\n')
+            }
+            if !title.is_empty() {
+                out.push_bytes(b"TITLE:")
+                let b: [u8] = title
+                push_escaped_vcard_bytes(mut out, b)
+                out.push_byte('\n')
+            }
+            if !url.is_empty() {
+                out.push_bytes(b"URL:")
+                if !url.contains("://") { out.push_bytes(b"https://") }
+                let b: [u8] = url
+                push_escaped_vcard_bytes(mut out, b)
+                out.push_byte('\n')
+            }
+            if !note.is_empty() {
+                out.push_bytes(b"NOTE:")
+                let b: [u8] = note
+                push_escaped_vcard_bytes(mut out, b)
+                out.push_byte('\n')
+            }
+            out.push_bytes(b"END:VCARD")
+            let content = std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+            from_content(move content)
+        }
+        .Email { to, subject, body } => {
+            let to = to.trim()
+            let subject = subject.trim()
+            let body = body.trim()
+            if to.is_empty() && subject.is_empty() && body.is_empty() {
+                return empty_payload()
+            }
+            let out = std.bytes.Bytes.with_capacity(32u64 + to.len() + subject.len() + body.len())
+            out.push_bytes(b"mailto:")
+            out.push_str(to)
+            let has_query = false
+            if !subject.is_empty() {
+                out.push_bytes(b"?subject=")
+                let b: [u8] = subject
+                push_percent_encoded_bytes(mut out, b)
+                has_query = true
+            }
+            if !body.is_empty() {
+                if has_query { out.push_bytes(b"&body=") } else { out.push_bytes(b"?body=") }
+                let b: [u8] = body
+                push_percent_encoded_bytes(mut out, b)
+            }
+            let content = std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+            from_content(move content)
+        }
+        .Phone { number } => {
+            let number = number.trim()
+            if number.is_empty() { return empty_payload() }
+            let src: [u8] = number
+            let out = std.bytes.Bytes.with_capacity(4u64 + src.len())
+            out.push_bytes(b"tel:")
+            let in_parameters = false
+            let has_digits = false
+            let is_first = true
+            for b in src {
+                if in_parameters {
+                    if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+                        out.push_byte(b)
+                    }
+                } else if b == ';' {
+                    in_parameters = true
+                    out.push_byte(';')
+                } else if b == '+' && is_first {
+                    out.push_byte('+')
+                    is_first = false
+                } else if b >= '0' && b <= '9' {
+                    out.push_byte(b)
+                    has_digits = true
+                    is_first = false
+                }
+            }
+            if !has_digits { return empty_payload() }
+            let content = std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+            from_content(move content)
+        }
+        .Geo { latitude, longitude, query } => {
+            let query = query.trim()
+            if latitude == 0.0 && longitude == 0.0 && query.is_empty() {
+                return empty_payload()
+            }
+            let lat = std.num.clamp(latitude, -90.0, 90.0)
+            let lon = std.num.clamp(longitude, -180.0, 180.0)
+            let out = std.bytes.Bytes.with_capacity(40u64 + query.len())
+            out.push_bytes(b"geo:")
+            append_clean_coordinate(mut out, lat)
+            out.push_byte(',')
+            append_clean_coordinate(mut out, lon)
+            if !query.is_empty() {
+                out.push_bytes(b"?q=")
+                let b: [u8] = query
+                push_percent_encoded_bytes(mut out, b)
+            }
+            let content = std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+            from_content(move content)
+        }
+        .Crypto { currency, address, amount, message, label } => {
+            let address = address.trim()
+            if address.is_empty() { return empty_payload() }
+            let amount = normalize_crypto_amount(amount)
+            let message = message.trim()
+            let label = label.trim()
+            let out = std.bytes.Bytes.with_capacity(48u64 + address.len() + label.len() + message.len())
+            out.push_str(currency.scheme())
+            out.push_byte(':')
+            out.push_str(address)
+            let has_query = false
+            match amount {
+                .Some(a) => {
+                    out.push_byte('?')
+                    match currency {
+                        .Monero => out.push_bytes(b"tx_amount="),
+                        _ => out.push_bytes(b"amount="),
+                    }
+                    out.push_str(a)
+                    has_query = true
+                }
+                .None => ()
+            }
+            if !label.is_empty() {
+                if has_query { out.push_bytes(b"&label=") } else { out.push_bytes(b"?label=") }
+                let b: [u8] = label
+                push_percent_encoded_bytes(mut out, b)
+                has_query = true
+            }
+            if !message.is_empty() {
+                if has_query { out.push_byte('&') } else { out.push_byte('?') }
+                match currency {
+                    .Monero => out.push_bytes(b"tx_description="),
+                    _ => out.push_bytes(b"message="),
+                }
+                let b: [u8] = message
+                push_percent_encoded_bytes(mut out, b)
+            }
+            let content = std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+            from_content(move content)
+        }
+    }
+}

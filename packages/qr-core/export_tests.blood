@@ -1,0 +1,34 @@
+namespace qr.core
+
+test "exports a png with metadata" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let png = qr.core.export_matrix_png(m, 128u64, [0u8, 0u8, 0u8, 255u8], [255u8, 255u8, 255u8, 255u8], 2u64, .Some("Sample QR metadata"))
+    assert png.len() > 100u64
+    assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
+    let found_text = false
+    for i in 0..png.len() - 4u64 {
+        if png[i] == 116u8 && png[i + 1u64] == 69u8 && png[i + 2u64] == 88u8 && png[i + 3u64] == 116u8 {
+            found_text = true
+        }
+    }
+    assert found_text
+    // IHDR width and height are big-endian at bytes 16..24.
+    assert png[16u64] == 0u8 && png[17u64] == 0u8 && png[18u64] == 0u8 && png[19u64] == 128u8
+    assert png[20u64] == 0u8 && png[21u64] == 0u8 && png[22u64] == 0u8 && png[23u64] == 128u8
+}
+
+test "rasterizes square resolutions" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    for resolution in [64u64, 128u64] {
+        let img = qr.core.rasterize_matrix(m, resolution, [0u8, 0u8, 0u8, 255u8], [255u8, 255u8, 255u8, 255u8], 2u64)
+        assert img.width == resolution && img.height == resolution
+        assert img.pixels.len() == resolution * resolution * 4u64
+    }
+}
+
+test "short input is returned unchanged" {
+    let input: [u8] = [110u8, 111u8, 116u8]
+    let out = qr.core.insert_text_chunk(input, "Description", "x")
+    assert out.len() == 3u64
+    assert out[0u64] == 110u8 && out[2u64] == 116u8
+}

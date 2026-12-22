@@ -1,0 +1,537 @@
+/// Browser-facing render engine exported as WebAssembly.
+///
+/// Optimized Blood implementation:
+/// - Hand-written single-pass std.json.Cursor decoder & direct std.bytes.Bytes encoder
+///   (drops @derive(std.Json) codegen bloat from app.wasm and skips reflection overhead)
+/// - Reuses precomputed background relative luminance across all 3 contrast checks
+/// - Exports `qr_render_raw` returning `[u32 meta_json_len LE][meta_json][raw svg]`
+///   to bypass JSON escaping/unescaping of the SVG entirely across JS <-> WASM
+/// - Copies output via 32-byte SIMD u8x32 (lowers to WASM v128.load/store)
+namespace qr.frontend
+
+pub struct RenderRequest {
+    tab: str = "url"
+    url: str = ""
+    text: str = ""
+    wifi_ssid: str = ""
+    wifi_password: str = ""
+    wifi_auth: str = "wpa"
+    wifi_hidden: bool = false
+    vcard_first: str = ""
+    vcard_last: str = ""
+    vcard_phone: str = ""
+    vcard_email: str = ""
+    vcard_org: str = ""
+    vcard_title: str = ""
+    vcard_url: str = ""
+    vcard_note: str = ""
+    email_to: str = ""
+    email_subject: str = ""
+    email_body: str = ""
+    phone_number: str = ""
+    geo_lat: str = ""
+    geo_lon: str = ""
+    geo_query: str = ""
+    crypto_currency: str = "bitcoin"
+    crypto_address: str = ""
+    crypto_amount: str = ""
+    crypto_message: str = ""
+    module_shape: str = "classy"
+    eye_frame_shape: str = "rounded"
+    eye_dot_shape: str = "circle"
+    module_color: str = "#000000"
+    eye_color: str = "#000000"
+    dot_color: str = "#008b99"
+    background_color: str = "#ffffff"
+    transparent: bool = false
+    logo_data_url: str = ""
+}
+
+pub struct RenderResponse {
+    content: str
+    raw_bytes: u64
+    cleaned_bytes: u64
+    stripped_params_count: u64
+    summary: str
+    show_preview: bool
+    is_empty: bool
+    error: str
+    svg: str
+    version: u64
+    size: u64
+    ecc: str
+    contrast_modules: f64
+    contrast_eye_frame: f64
+    contrast_eye_dot: f64
+    contrast_acceptable: bool
+    contrast_failures: u64
+    query_present: bool
+    query_total: u64
+    query_tracking: u64
+    query_stripped_tracking_url: str
+    query_stripped_all_url: str
+    geo_incomplete: bool
+    geo_invalid: bool
+    crypto_amount_invalid: bool
+}
+
+priv fn decode_request(src: [u8]) -> qr.frontend.RenderRequest {
+    let req = RenderRequest {}
+    if src.is_empty() { return req }
+    let c = std.json.Cursor.new(src)
+    let _ = try {
+        loop {
+            let next = c.next_field()?
+            let .Some(f) = next else { break }
+            if f.key_eq("tab") { req.tab = f.value.as_str()? }
+            else if f.key_eq("url") { req.url = f.value.as_str()? }
+            else if f.key_eq("text") { req.text = f.value.as_str()? }
+            else if f.key_eq("wifi_ssid") { req.wifi_ssid = f.value.as_str()? }
+            else if f.key_eq("wifi_password") { req.wifi_password = f.value.as_str()? }
+            else if f.key_eq("wifi_auth") { req.wifi_auth = f.value.as_str()? }
+            else if f.key_eq("wifi_hidden") { req.wifi_hidden = f.value.as_bool()? }
+            else if f.key_eq("vcard_first") { req.vcard_first = f.value.as_str()? }
+            else if f.key_eq("vcard_last") { req.vcard_last = f.value.as_str()? }
+            else if f.key_eq("vcard_phone") { req.vcard_phone = f.value.as_str()? }
+            else if f.key_eq("vcard_email") { req.vcard_email = f.value.as_str()? }
+            else if f.key_eq("vcard_org") { req.vcard_org = f.value.as_str()? }
+            else if f.key_eq("vcard_title") { req.vcard_title = f.value.as_str()? }
+            else if f.key_eq("vcard_url") { req.vcard_url = f.value.as_str()? }
+            else if f.key_eq("vcard_note") { req.vcard_note = f.value.as_str()? }
+            else if f.key_eq("email_to") { req.email_to = f.value.as_str()? }
+            else if f.key_eq("email_subject") { req.email_subject = f.value.as_str()? }
+            else if f.key_eq("email_body") { req.email_body = f.value.as_str()? }
+            else if f.key_eq("phone_number") { req.phone_number = f.value.as_str()? }
+            else if f.key_eq("geo_lat") { req.geo_lat = f.value.as_str()? }
+            else if f.key_eq("geo_lon") { req.geo_lon = f.value.as_str()? }
+            else if f.key_eq("geo_query") { req.geo_query = f.value.as_str()? }
+            else if f.key_eq("crypto_currency") { req.crypto_currency = f.value.as_str()? }
+            else if f.key_eq("crypto_address") { req.crypto_address = f.value.as_str()? }
+            else if f.key_eq("crypto_amount") { req.crypto_amount = f.value.as_str()? }
+            else if f.key_eq("crypto_message") { req.crypto_message = f.value.as_str()? }
+            else if f.key_eq("module_shape") { req.module_shape = f.value.as_str()? }
+            else if f.key_eq("eye_frame_shape") { req.eye_frame_shape = f.value.as_str()? }
+            else if f.key_eq("eye_dot_shape") { req.eye_dot_shape = f.value.as_str()? }
+            else if f.key_eq("module_color") { req.module_color = f.value.as_str()? }
+            else if f.key_eq("eye_color") { req.eye_color = f.value.as_str()? }
+            else if f.key_eq("dot_color") { req.dot_color = f.value.as_str()? }
+            else if f.key_eq("background_color") { req.background_color = f.value.as_str()? }
+            else if f.key_eq("transparent") { req.transparent = f.value.as_bool()? }
+            else if f.key_eq("logo_data_url") { req.logo_data_url = f.value.as_str()? }
+            else { f.value.skip_value()? }
+        }
+    } catch {
+        std.json.Bad { .. } => (),
+    }
+    req
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    if std.f64.is_finite(x) {
+        let tmp = ""
+        std.text.push_f64_trimmed(mut tmp, x, 6u8)
+        out.push_str(tmp)
+    } else {
+        out.push_bytes(b"0")
+    }
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_bytes(b"true") } else { out.push_bytes(b"false") }
+}
+
+priv fn encode_meta_fields(r: qr.frontend.RenderResponse, mut out: std.bytes.Bytes) {
+    out.push_bytes(b"{\"content\":")
+    std.json.push_str(mut out, r.content)
+    out.push_bytes(b",\"raw_bytes\":")
+    out.push_u64(r.raw_bytes)
+    out.push_bytes(b",\"cleaned_bytes\":")
+    out.push_u64(r.cleaned_bytes)
+    out.push_bytes(b",\"stripped_params_count\":")
+    out.push_u64(r.stripped_params_count)
+    out.push_bytes(b",\"summary\":")
+    std.json.push_str(mut out, r.summary)
+    out.push_bytes(b",\"show_preview\":")
+    push_json_bool(mut out, r.show_preview)
+    out.push_bytes(b",\"is_empty\":")
+    push_json_bool(mut out, r.is_empty)
+    out.push_bytes(b",\"error\":")
+    std.json.push_str(mut out, r.error)
+    out.push_bytes(b",\"version\":")
+    out.push_u64(r.version)
+    out.push_bytes(b",\"size\":")
+    out.push_u64(r.size)
+    out.push_bytes(b",\"ecc\":")
+    std.json.push_str(mut out, r.ecc)
+    out.push_bytes(b",\"contrast_modules\":")
+    push_json_f64(mut out, r.contrast_modules)
+    out.push_bytes(b",\"contrast_eye_frame\":")
+    push_json_f64(mut out, r.contrast_eye_frame)
+    out.push_bytes(b",\"contrast_eye_dot\":")
+    push_json_f64(mut out, r.contrast_eye_dot)
+    out.push_bytes(b",\"contrast_acceptable\":")
+    push_json_bool(mut out, r.contrast_acceptable)
+    out.push_bytes(b",\"contrast_failures\":")
+    out.push_u64(r.contrast_failures)
+    out.push_bytes(b",\"query_present\":")
+    push_json_bool(mut out, r.query_present)
+    out.push_bytes(b",\"query_total\":")
+    out.push_u64(r.query_total)
+    out.push_bytes(b",\"query_tracking\":")
+    out.push_u64(r.query_tracking)
+    out.push_bytes(b",\"query_stripped_tracking_url\":")
+    std.json.push_str(mut out, r.query_stripped_tracking_url)
+    out.push_bytes(b",\"query_stripped_all_url\":")
+    std.json.push_str(mut out, r.query_stripped_all_url)
+    out.push_bytes(b",\"geo_incomplete\":")
+    push_json_bool(mut out, r.geo_incomplete)
+    out.push_bytes(b",\"geo_invalid\":")
+    push_json_bool(mut out, r.geo_invalid)
+    out.push_bytes(b",\"crypto_amount_invalid\":")
+    push_json_bool(mut out, r.crypto_amount_invalid)
+}
+
+priv fn parse_wifi_auth(s: str) -> qr.core.WifiAuth {
+    match s {
+        "wep" => .Wep,
+        "nopass" => .Nopass,
+        _ => .Wpa,
+    }
+}
+
+priv fn parse_currency(s: str) -> qr.core.CryptoCurrency {
+    match s {
+        "ethereum" => .Ethereum,
+        "solana" => .Solana,
+        "monero" => .Monero,
+        "litecoin" => .Litecoin,
+        _ => .Bitcoin,
+    }
+}
+
+priv fn parse_module_shape(s: str) -> qr.core.ModuleShape {
+    match s {
+        "square" => .Square,
+        "smooth" => .Smooth,
+        "dots" => .Dots,
+        _ => .Classy,
+    }
+}
+
+priv fn parse_eye_frame(s: str) -> qr.core.EyeFrameShape {
+    match s {
+        "square" => .Square,
+        "circle" => .Circle,
+        _ => .Rounded,
+    }
+}
+
+priv fn parse_eye_dot(s: str) -> qr.core.EyeDotShape {
+    match s {
+        "square" => .Square,
+        "rounded" => .Rounded,
+        _ => .Circle,
+    }
+}
+
+priv fn parse_geo_pair(lat_text: str, lon_text: str) -> Option<(f64, f64)> {
+    let lat = std.num.parse_f64(lat_text.trim()) ?? { return .None }
+    let lon = std.num.parse_f64(lon_text.trim()) ?? { return .None }
+    if !std.f64.is_finite(lat) || !std.f64.is_finite(lon) {
+        return .None
+    }
+    if std.f64.abs(lat) > 90.0 || std.f64.abs(lon) > 180.0 {
+        return .None
+    }
+    .Some((lat, lon))
+}
+
+/// Computes the complete render result for one studio form state.
+pub fn render_request(req: qr.frontend.RenderRequest) -> qr.frontend.RenderResponse {
+    let geo_incomplete = false
+    let geo_invalid = false
+    let crypto_amount_invalid = false
+
+    let payload: qr.core.Payload = match req.tab {
+        "text" => qr.core.Payload.Text { text: req.text.clone() }
+        "wifi" => qr.core.Payload.Wifi {
+            ssid: req.wifi_ssid.clone()
+            password: req.wifi_password.clone()
+            auth_type: parse_wifi_auth(req.wifi_auth)
+            hidden: req.wifi_hidden
+        }
+        "vcard" => qr.core.Payload.VCard {
+            first_name: req.vcard_first.clone()
+            last_name: req.vcard_last.clone()
+            phone: req.vcard_phone.clone()
+            email: req.vcard_email.clone()
+            organization: req.vcard_org.clone()
+            title: req.vcard_title.clone()
+            url: req.vcard_url.clone()
+            note: req.vcard_note.clone()
+        }
+        "email" => qr.core.Payload.Email {
+            to: req.email_to.clone()
+            subject: req.email_subject.clone()
+            body: req.email_body.clone()
+        }
+        "phone" => qr.core.Payload.Phone { number: req.phone_number.clone() }
+        "geo" => {
+            let lat = req.geo_lat.trim()
+            let lon = req.geo_lon.trim()
+            let lat_empty = lat.is_empty()
+            let lon_empty = lon.is_empty()
+            let both_empty = lat_empty && lon_empty
+            let started = !both_empty
+            geo_incomplete = started && (lat_empty || lon_empty)
+            let pair: Option<(f64, f64)> = if !lat_empty && !lon_empty { parse_geo_pair(req.geo_lat, req.geo_lon) } else { Option<(f64, f64)>.None }
+            geo_invalid = started && !geo_incomplete && pair is .None
+            match pair {
+                .Some((latitude, longitude)) => qr.core.Payload.Geo {
+                    latitude
+                    longitude
+                    query: req.geo_query.clone()
+                }
+                .None => qr.core.Payload.Text { text: "" }
+            }
+        }
+        "crypto" => {
+            let amount_valid = req.crypto_amount.trim().is_empty() || qr.core.normalize_crypto_amount(req.crypto_amount) is .Some(_)
+            crypto_amount_invalid = !amount_valid
+            if amount_valid {
+                qr.core.Payload.Crypto {
+                    currency: parse_currency(req.crypto_currency)
+                    address: req.crypto_address.clone()
+                    amount: req.crypto_amount.clone()
+                    message: req.crypto_message.clone()
+                    label: ""
+                }
+            } else {
+                qr.core.Payload.Text { text: "" }
+            }
+        }
+        _ => qr.core.Payload.Url { url: req.url.clone(), strip_tracking: false }
+    }
+
+    let sanitized = payload.sanitize()
+    let content = sanitized.content.clone()
+    let is_empty = content.is_empty()
+
+    let summary = if is_empty {
+        "Nothing to encode yet"
+    } else {
+        match req.tab {
+            "wifi" => {
+                let ssid = req.wifi_ssid.trim()
+                if ssid.is_empty() { "Wi-Fi network" } else { "Wi-Fi network · ${ssid}" }
+            }
+            "vcard" => {
+                let first = req.vcard_first.trim()
+                let last = req.vcard_last.trim()
+                let name = if first.is_empty() { last } else if last.is_empty() { first } else { "${first} ${last}" }
+                if name.is_empty() { "Contact card" } else { "Contact card · ${name}" }
+            }
+            "email" => {
+                let recipient = req.email_to.trim()
+                if recipient.is_empty() { "Email draft" } else { "Email draft · ${recipient}" }
+            }
+            "crypto" => {
+                let label = parse_currency(req.crypto_currency).label()
+                let address = req.crypto_address.trim()
+                if address.is_empty() { label } else { "${label} · ${address}" }
+            }
+            _ => content.clone(),
+        }
+    }
+
+    let show_preview = if is_empty {
+        true
+    } else {
+        match req.tab {
+            "url" => content != req.url.trim()
+            "text" => false
+            _ => true,
+        }
+    }
+
+    let query: Option<qr.core.UrlQueryInfo> = if req.tab == "url" { qr.core.inspect_url_query(req.url) } else { Option<qr.core.UrlQueryInfo>.None }
+    let query_present = false
+    let query_total: u64 = 0u64
+    let query_tracking: u64 = 0u64
+    let query_stripped_tracking_url = ""
+    let query_stripped_all_url = ""
+    match query {
+        .Some(q) => {
+            query_present = true
+            query_total = q.total_param_count
+            query_tracking = q.tracking_param_count
+            query_stripped_tracking_url = q.stripped_tracking_url
+            query_stripped_all_url = q.stripped_all_url
+        }
+        .None => ()
+    }
+
+    // Compute background luminance once and reuse for all three regions.
+    let background: str = if req.transparent { "#FFFFFF" } else { req.background_color }
+    let bg_lum = qr.core.relative_luminance(background)
+    let ratio_modules = qr.core.contrast_from_luminance(qr.core.relative_luminance(req.module_color), bg_lum)
+    let ratio_eye = qr.core.contrast_from_luminance(qr.core.relative_luminance(req.eye_color), bg_lum)
+    let ratio_dot = qr.core.contrast_from_luminance(qr.core.relative_luminance(req.dot_color), bg_lum)
+    let failures: u64 = 0u64
+    if ratio_modules < 3.0 { failures += 1u64 }
+    if ratio_eye < 3.0 { failures += 1u64 }
+    if ratio_dot < 3.0 { failures += 1u64 }
+    let acceptable = failures == 0u64
+
+    let error = ""
+    let svg = ""
+    let version: u64 = 0u64
+    let size: u64 = 0u64
+    let ecc = ""
+
+    if !is_empty {
+        let overlay: qr.core.Overlay = if req.logo_data_url.is_empty() { .None } else { .Image }
+        let encoded: Result<qr.core.QrMatrix, str> = try {
+            .Ok(qr.core.encode(content, .Auto, overlay)?)
+        } catch {
+            qr.core.EncodeError { message } => .Err(message),
+        }
+        match encoded {
+            .Ok(matrix) => {
+                version = matrix.version
+                size = matrix.size
+                ecc = matrix.ec_level.label()
+                let logo: Option<qr.core.LogoConfig> = if req.logo_data_url.is_empty() {
+                    .None
+                } else {
+                    .Some(qr.core.LogoConfig {
+                        data_url: req.logo_data_url.clone()
+                        shape: .Rounded
+                        scale_percent: 22.0
+                    })
+                }
+                let bg: Option<str> = if req.transparent { .None } else { .Some(req.background_color.clone()) }
+                let config = qr.core.VectorRenderConfig {
+                    margin_modules: 2u64
+                    module_shape: parse_module_shape(req.module_shape)
+                    eye_frame_shape: parse_eye_frame(req.eye_frame_shape)
+                    eye_dot_shape: parse_eye_dot(req.eye_dot_shape)
+                    code_color: req.module_color.clone()
+                    eye_color: .Some(req.eye_color.clone())
+                    eye_dot_color: .Some(req.dot_color.clone())
+                    bg_color: bg
+                    logo: logo
+                    ..qr.core.VectorRenderConfig.default()
+                }
+                svg = qr.core.render_svg(matrix, config)
+            }
+            .Err(message) => {
+                error = if message.contains("too long") {
+                    "This payload is larger than a QR code can hold."
+                } else {
+                    message
+                }
+            }
+        }
+    }
+
+    RenderResponse {
+        content
+        raw_bytes: sanitized.raw_bytes
+        cleaned_bytes: sanitized.cleaned_bytes
+        stripped_params_count: sanitized.stripped_params_count
+        summary
+        show_preview
+        is_empty
+        error
+        svg
+        version
+        size
+        ecc
+        contrast_modules: ratio_modules
+        contrast_eye_frame: ratio_eye
+        contrast_eye_dot: ratio_dot
+        contrast_acceptable: acceptable
+        contrast_failures: failures
+        query_present
+        query_total
+        query_tracking
+        query_stripped_tracking_url
+        query_stripped_all_url
+        geo_incomplete
+        geo_invalid
+        crypto_amount_invalid
+    }
+}
+
+priv fn copy_slice_fast(src: [u8], mut out: [u8], count: u64) {
+    let i: u64 = 0u64
+    if count >= 32u64 {
+        while i + 32u64 <= count {
+            let v = std.simd.u8x32.load_slice(src, i)
+            std.simd.u8x32.store_slice(v, mut out, i)
+            i += 32u64
+        }
+    }
+    while i < count {
+        out[i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Decodes a JSON request and returns a JSON response.
+pub fn render_json(request_json: str) -> str {
+    let src: [u8] = request_json
+    let req = decode_request(src)
+    let resp = render_request(req)
+    let out = std.bytes.Bytes.with_capacity(512u64 + resp.svg.len() + resp.svg.len() / 8u64)
+    encode_meta_fields(resp, mut out)
+    out.push_bytes(b",\"svg\":")
+    std.json.push_str(mut out, resp.svg)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "{}" }
+}
+
+/// C ABI: renders a JSON request into `out` as JSON, returning the total byte length.
+@export("qr_render")
+pub fn qr_render(request: [u8], mut out: [u8]) -> u32 {
+    let req = decode_request(request)
+    let resp = render_request(req)
+    let buf = std.bytes.Bytes.with_capacity(512u64 + resp.svg.len() + resp.svg.len() / 8u64)
+    encode_meta_fields(resp, mut buf)
+    buf.push_bytes(b",\"svg\":")
+    std.json.push_str(mut buf, resp.svg)
+    buf.push_byte('}')
+    let src = buf.view_of()
+    let total = src.len()
+    let cap = out.len()
+    let n = if total < cap { total } else { cap }
+    copy_slice_fast(src, mut out, n)
+    total.to_u32()
+}
+
+/// C ABI fast path: writes `[u32 meta_json_len LE][meta_json][raw unescaped svg]` into `out`.
+/// Eliminates JSON escaping of SVG bytes on the WASM side and unescaping on the JS side.
+@export("qr_render_raw")
+pub fn qr_render_raw(request: [u8], mut out: [u8]) -> u32 {
+    let req = decode_request(request)
+    let resp = render_request(req)
+    let buf = std.bytes.Bytes.with_capacity(512u64 + resp.svg.len())
+    buf.push_u32_le(0u32)
+    encode_meta_fields(resp, mut buf)
+    buf.push_byte('}')
+    let meta_len = buf.len() - 4u64
+    buf.put_u32_le(0u64, meta_len.to_u32())
+    buf.push_str(resp.svg)
+    let src = buf.view_of()
+    let total = src.len()
+    let cap = out.len()
+    let n = if total < cap { total } else { cap }
+    copy_slice_fast(src, mut out, n)
+    total.to_u32()
+}
+
+@export("qr_abi_version")
+pub fn qr_abi_version() -> u32 {
+    1u32
+}

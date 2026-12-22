@@ -1,0 +1,506 @@
+/// Scanability verification for clean, axis-aligned QR images.
+///
+/// Optimized Blood implementation:
+/// - Division-free opaque fast path + exact Rec.601 fixed-point luma conversion
+/// - SIMD u8x32 min/max scan and SIMD early-row skip for bounding-box detection
+/// - 15-pixel format-bit BCH probe before sampling any candidate version grid
+/// - Single-pass unmask + codeword extraction without intermediate matrix clone
+namespace qr.core
+
+@derive(Eq, Copy)
+pub enum ScanStatus { Verified, Uncertain, Unscannable }
+
+pub struct VerificationReport {
+    pub status: qr.core.ScanStatus,
+    pub decoded_content: Option<str>,
+    pub contrast_ratio: f64,
+    pub is_contrast_acceptable: bool,
+    pub reason: str,
+}
+
+fn unscannable(contrast: f64, reason: str) -> qr.core.VerificationReport {
+    VerificationReport {
+        status: .Unscannable
+        decoded_content: .None
+        contrast_ratio: contrast
+        is_contrast_acceptable: contrast >= 3.0
+        reason: reason.clone()
+    }
+}
+
+@inline
+priv fn mask_bit(mask: u8, x: u64, y: u64) -> bool {
+    match mask {
+        0u8 => ((x + y) & 1u64) == 0u64,
+        1u8 => (y & 1u64) == 0u64,
+        2u8 => (x % 3u64) == 0u64,
+        3u8 => ((x + y) % 3u64) == 0u64,
+        4u8 => (((x / 3u64) + (y / 2u64)) & 1u64) == 0u64,
+        5u8 => ((x * y) & 1u64) + ((x * y) % 3u64) == 0u64,
+        6u8 => ((((x * y) & 1u64) + ((x * y) % 3u64)) & 1u64) == 0u64,
+        _ => ((((x + y) & 1u64) + ((x * y) % 3u64)) & 1u64) == 0u64,
+    }
+}
+
+priv fn decode_format_bits(bits: u32) -> Option<(qr.core.EccLevel, u8)> {
+    let decoded = bits ^ 0x5412u32
+    let data = decoded >> 10u32
+    if data > 31u32 { return .None }
+    let rem = data
+    for _ in 0..10u64 {
+        rem = (rem << 1u32) ^ ((rem >> 9u32) * 0x537u32)
+    }
+    if ((data << 10u32) | rem) != decoded { return .None }
+    let fmt = data >> 3u32
+    let ecl = match fmt {
+        0u32 => qr.core.EccLevel.M,
+        1u32 => qr.core.EccLevel.L,
+        2u32 => qr.core.EccLevel.H,
+        3u32 => qr.core.EccLevel.Q,
+        _ => return .None,
+    }
+    .Some((ecl, (data & 7u32).to_u8()))
+}
+
+@inline
+priv fn sample_dark(
+    luma: [u8],
+    width: u64,
+    min_x: u64,
+    min_y: u64,
+    bbox_w: u64,
+    bbox_h: u64,
+    size2: u64,
+    mx: u64,
+    my: u64,
+    threshold: u32,
+) -> bool {
+    let py = min_y + ((my * 2u64 + 1u64) * bbox_h) / size2
+    let px = min_x + ((mx * 2u64 + 1u64) * bbox_w) / size2
+    luma[py * width + px].to_u32() < threshold
+}
+
+/// Probes only the 15 format-bit pixels before allocating or sampling the full grid.
+priv fn probe_format_from_luma(
+    luma: [u8],
+    width: u64,
+    min_x: u64,
+    min_y: u64,
+    bbox_w: u64,
+    bbox_h: u64,
+    size: u64,
+    threshold: u32,
+) -> Option<(qr.core.EccLevel, u8)> {
+    let size2 = 2u64 * size
+    let bits: u32 = 0u32
+    for i in 0..6u64 {
+        if sample_dark(luma, width, min_x, min_y, bbox_w, bbox_h, size2, 8u64, i, threshold) {
+            bits = bits | (1u32 << i.to_u32())
+        }
+    }
+    if sample_dark(luma, width, min_x, min_y, bbox_w, bbox_h, size2, 8u64, 7u64, threshold) {
+        bits = bits | (1u32 << 6u32)
+    }
+    if sample_dark(luma, width, min_x, min_y, bbox_w, bbox_h, size2, 8u64, 8u64, threshold) {
+        bits = bits | (1u32 << 7u32)
+    }
+    if sample_dark(luma, width, min_x, min_y, bbox_w, bbox_h, size2, 7u64, 8u64, threshold) {
+        bits = bits | (1u32 << 8u32)
+    }
+    for i in 9..15u64 {
+        if sample_dark(luma, width, min_x, min_y, bbox_w, bbox_h, size2, 14u64 - i, 8u64, threshold) {
+            bits = bits | (1u32 << i.to_u32())
+        }
+    }
+    decode_format_bits(bits)
+}
+
+@inline
+priv fn read_bits(data: [u8], bit_pos: u64, count: u32) -> Option<u64> {
+    if count > 32u32 { return .None }
+    if bit_pos + count.to_u64() > data.len() * 8u64 { return .None }
+    let out: u64 = 0u64
+    let byte_i = bit_pos >> 3u64
+    let bit_in_byte = (bit_pos & 7u64).to_u32()
+    let rem = count
+    while rem > 0u32 {
+        let cur = data[byte_i].to_u32()
+        let avail = 8u32 - bit_in_byte
+        let take = if rem < avail { rem } else { avail }
+        let shift = avail - take
+        let mask = (1u32 << take) - 1u32
+        out = (out << take.to_u64()) | ((cur >> shift) & mask).to_u64()
+        rem -= take
+        bit_in_byte = 0u32
+        byte_i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn decode_sampled(
+    version: u64,
+    size: u64,
+    ecl: qr.core.EccLevel,
+    mask: u8,
+    luma: [u8],
+    width: u64,
+    min_x: u64,
+    min_y: u64,
+    bbox_w: u64,
+    bbox_h: u64,
+    threshold: u32,
+) -> Option<str> {
+    let fns = qr.core.function_mask(version)
+    if fns.len() != size * size { return .None }
+    let fns_s: [bool] = fns
+
+    // Precompute sample x and y pixel coordinates once per module index.
+    let size2 = 2u64 * size
+    let px_lut: Vec<u64> = Vec.with_capacity(size)
+    let py_lut: Vec<u64> = Vec.with_capacity(size)
+    for i in 0..size {
+        px_lut.push(min_x + ((i * 2u64 + 1u64) * bbox_w) / size2)
+        py_lut.push((min_y + ((i * 2u64 + 1u64) * bbox_h) / size2) * width)
+    }
+    let px_s: [u64] = px_lut
+    let py_s: [u64] = py_lut
+
+    let rawcodewords = qr.core.get_num_raw_data_modules(version) / 8u64
+    let codewords = std.Vec.filled<u8>(rawcodewords, 0u8)
+    let bit_i: u64 = 0u64
+    let total_bits = rawcodewords * 8u64
+    let right: i64 = size.to_i64() - 1i64
+    while right >= 1i64 {
+        if right == 6i64 { right = 5i64 }
+        let upward = ((right + 1i64) & 2i64) == 0i64
+        let rx = right.to_u64()
+        for vert in 0..size {
+            let y = if upward { size - 1u64 - vert } else { vert }
+            let mrow = y * size
+            let prow = py_s[y]
+            for j in 0..2u64 {
+                let x = rx - j
+                let idx = mrow + x
+                if !fns_s[idx] && bit_i < total_bits {
+                    let dark = luma[prow + px_s[x]].to_u32() < threshold
+                    if mask_bit(mask, x, y) { dark = !dark }
+                    if dark {
+                        let byte_i = bit_i >> 3u64
+                        let shift = 7u32 - (bit_i & 7u64).to_u32()
+                        codewords[byte_i] = codewords[byte_i] | (1u32 << shift).to_u8()
+                    }
+                    bit_i += 1u64
+                }
+            }
+        }
+        right -= 2i64
+    }
+
+    // Deinterleave data codewords straight into `data` (skipping ECC block allocation).
+    let numblocks = table_get(NUM_ERROR_CORRECTION_BLOCKS, version, ecl)
+    let blockecclen = table_get(ECC_CODEWORDS_PER_BLOCK, version, ecl)
+    let numshortblocks = numblocks - rawcodewords % numblocks
+    let shortblocklen = rawcodewords / numblocks
+    let shortdatlen = shortblocklen - blockecclen
+    let data_cap = qr.core.get_num_data_codewords(version, ecl)
+    let data = std.Vec.filled<u8>(data_cap, 0u8)
+    let cw_s: [u8] = codewords
+    let short_stride = numblocks * shortdatlen
+    for i in 0..shortdatlen {
+        let base = i * numblocks
+        for j in 0..numblocks {
+            if base + j >= cw_s.len() { return .None }
+            let extra_offset = if j > numshortblocks { j - numshortblocks } else { 0u64 }
+            let dst = j * shortdatlen + extra_offset + i
+            data[dst] = cw_s[base + j]
+        }
+    }
+    if numshortblocks < numblocks {
+        let src_base = short_stride
+        for j in numshortblocks..numblocks {
+            let src = src_base + (j - numshortblocks)
+            if src >= cw_s.len() { return .None }
+            let dst = (j + 1u64) * shortdatlen + (j - numshortblocks)
+            data[dst] = cw_s[src]
+        }
+    }
+
+    // Parse byte-mode segments directly from `data`.
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let data_s: [u8] = data
+    let pos: u64 = 0u64
+    let cap_bits = data_s.len() * 8u64
+    while pos + 4u64 <= cap_bits {
+        let mode = read_bits(data_s, pos, 4u32) ?? { return .None }
+        pos += 4u64
+        if mode == 0u64 { break }
+        if mode != 4u64 { return .None }
+        let ccbits: u32 = if version <= 9u64 { 8u32 } else { 16u32 }
+        let count = read_bits(data_s, pos, ccbits) ?? { return .None }
+        pos += ccbits.to_u64()
+        if count > 65535u64 || pos + count * 8u64 > cap_bits { return .None }
+        let seg_start = out.len()
+        for _ in 0..count {
+            let b = read_bits(data_s, pos, 8u32) ?? { return .None }
+            out.push_byte(b.to_u8())
+            pos += 8u64
+        }
+        std.bytes.validate_utf8(out.view_range(seg_start, out.len())) catch { std.Malformed { .. } => return .None }
+    }
+    .Some(std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => return .None })
+}
+
+priv fn min_max_luma(pixels: [u8], count: u64) -> (u8, u8) {
+    let min_l: u8 = 255u8
+    let max_l: u8 = 0u8
+    let i: u64 = 0u64
+    if count >= 32u64 {
+        let vmin = std.simd.u8x32.splat(255u8)
+        let vmax = std.simd.u8x32.splat(0u8)
+        while i + 32u64 <= count {
+            let v = std.simd.u8x32.load_slice(pixels, i)
+            vmin = std.simd.u8x32.min(vmin, v)
+            vmax = std.simd.u8x32.max(vmax, v)
+            i += 32u64
+        }
+        let amin = std.simd.u8x32.to_array(vmin)
+        let amax = std.simd.u8x32.to_array(vmax)
+        for k in 0..32u64 {
+            if amin[k] < min_l { min_l = amin[k] }
+            if amax[k] > max_l { max_l = amax[k] }
+        }
+    }
+    while i < count {
+        let v = pixels[i]
+        if v < min_l { min_l = v }
+        if v > max_l { max_l = v }
+        i += 1u64
+    }
+    (min_l, max_l)
+}
+
+@inline
+priv fn row_min_luma(row: [u8]) -> u8 {
+    let w = row.len()
+    let min_v: u8 = 255u8
+    let i: u64 = 0u64
+    if w >= 32u64 {
+        let vmin = std.simd.u8x32.splat(255u8)
+        while i + 32u64 <= w {
+            vmin = std.simd.u8x32.min(vmin, std.simd.u8x32.load_slice(row, i))
+            i += 32u64
+        }
+        let a = std.simd.u8x32.to_array(vmin)
+        for k in 0..32u64 {
+            if a[k] < min_v { min_v = a[k] }
+        }
+    }
+    while i < w {
+        if row[i] < min_v { min_v = row[i] }
+        i += 1u64
+    }
+    min_v
+}
+
+pub fn verify_luma(width: u64, height: u64, luma_pixels: [u8], expected: str, dark_hex: str, light_hex: str) -> qr.core.VerificationReport {
+    let contrast = qr.core.contrast_ratio(dark_hex, light_hex)
+    let count = width * height
+    if expected.is_empty() || width == 0u64 || height == 0u64 || luma_pixels.len() < count {
+        return unscannable(contrast, "")
+    }
+    let mm = min_max_luma(luma_pixels, count)
+    let min_l = mm.0
+    let max_l = mm.1
+    if max_l <= min_l + 8u8 {
+        return unscannable(contrast, "")
+    }
+    let threshold = (min_l.to_u32() + max_l.to_u32()) / 2u32
+    let thresh_u8 = threshold.to_u8()
+
+    // SIMD early-row-skip bounding box: find top/bottom rows, then scan inward from edges only.
+    let min_y: u64 = height
+    let max_y: u64 = 0u64
+    let min_x: u64 = width
+    let max_x: u64 = 0u64
+    for y in 0..height {
+        let row_start = y * width
+        let row = luma_pixels[row_start..row_start + width]
+        if row_min_luma(row) >= thresh_u8 { continue }
+        if y < min_y { min_y = y }
+        max_y = y
+        let lx: u64 = 0u64
+        let lx_lim = if min_x < width { min_x } else { width }
+        while lx < lx_lim {
+            if row[lx] < thresh_u8 {
+                min_x = lx
+                break
+            }
+            lx += 1u64
+        }
+        let rx: u64 = width
+        while rx > max_x + 1u64 {
+            rx -= 1u64
+            if row[rx] < thresh_u8 {
+                max_x = rx
+                break
+            }
+        }
+    }
+    if min_y >= height { return unscannable(contrast, "") }
+    // Ensure max_x covers at least min_x for single-column edge case.
+    if max_x < min_x { max_x = min_x }
+    let bbox_w = max_x - min_x + 1u64
+    let bbox_h = max_y - min_y + 1u64
+
+    for ver in 1..=40u64 {
+        let size = ver * 4u64 + 17u64
+        if bbox_w < size || bbox_h < size { continue }
+        match probe_format_from_luma(luma_pixels, width, min_x, min_y, bbox_w, bbox_h, size, threshold) {
+            .None => continue,
+            .Some((ecl, mask)) => {
+                match decode_sampled(ver, size, ecl, mask, luma_pixels, width, min_x, min_y, bbox_w, bbox_h, threshold) {
+                    .Some(decoded) => {
+                        let is_contrast_acceptable = contrast >= 3.0
+                        if decoded == expected {
+                            if is_contrast_acceptable {
+                                return VerificationReport {
+                                    status: .Verified
+                                    decoded_content: .Some(decoded)
+                                    contrast_ratio: contrast
+                                    is_contrast_acceptable: true
+                                    reason: ""
+                                }
+                            }
+                            let reason = "Low contrast ratio ("
+                            reason.push(std.text.fmt_f64_fixed(contrast, 1u64))
+                            reason.push(":1)")
+                            return VerificationReport {
+                                status: .Uncertain
+                                decoded_content: .Some(decoded)
+                                contrast_ratio: contrast
+                                is_contrast_acceptable: false
+                                reason
+                            }
+                        }
+                        return VerificationReport {
+                            status: .Uncertain
+                            decoded_content: .Some(decoded)
+                            contrast_ratio: contrast
+                            is_contrast_acceptable
+                            reason: "Decoded text did not match expected payload"
+                        }
+                    }
+                    .None => continue,
+                }
+            }
+        }
+    }
+    unscannable(contrast, "")
+}
+
+/// Converts RGBA8 pixels to luma, compositing transparency over white (division-free, 4 px/iter).
+pub fn rgba_to_luma(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
+    let n = width * height
+    let out = std.Vec.filled<u8>(n, 255u8)
+    let out_s = out.view_of_mut()
+    let safe_n = rgba.len() / 4u64
+    let count = if n < safe_n { n } else { safe_n }
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let at = i * 4u64
+        let p0 = std.bytes.load_u32_le(rgba, at)
+        let p1 = std.bytes.load_u32_le(rgba, at + 4u64)
+        let p2 = std.bytes.load_u32_le(rgba, at + 8u64)
+        let p3 = std.bytes.load_u32_le(rgba, at + 12u64)
+        if ((p0 & p1 & p2 & p3) >> 24u32) == 255u32 {
+            out_s[i] = ((19595u32 * (p0 & 255u32) + 38470u32 * ((p0 >> 8u32) & 255u32) + 7471u32 * ((p0 >> 16u32) & 255u32) + 32768u32) >> 16u32).to_u8()
+            out_s[i + 1u64] = ((19595u32 * (p1 & 255u32) + 38470u32 * ((p1 >> 8u32) & 255u32) + 7471u32 * ((p1 >> 16u32) & 255u32) + 32768u32) >> 16u32).to_u8()
+            out_s[i + 2u64] = ((19595u32 * (p2 & 255u32) + 38470u32 * ((p2 >> 8u32) & 255u32) + 7471u32 * ((p2 >> 16u32) & 255u32) + 32768u32) >> 16u32).to_u8()
+            out_s[i + 3u64] = ((19595u32 * (p3 & 255u32) + 38470u32 * ((p3 >> 8u32) & 255u32) + 7471u32 * ((p3 >> 16u32) & 255u32) + 32768u32) >> 16u32).to_u8()
+        } else {
+            for k in 0..4u64 {
+                let kat = at + k * 4u64
+                let a = rgba[kat + 3u64]
+                if a == 255u8 {
+                    let r = rgba[kat].to_u32()
+                    let g = rgba[kat + 1u64].to_u32()
+                    let b = rgba[kat + 2u64].to_u32()
+                    out_s[i + k] = ((19595u32 * r + 38470u32 * g + 7471u32 * b + 32768u32) >> 16u32).to_u8()
+                } else if a == 0u8 {
+                    out_s[i + k] = 255u8
+                } else {
+                    let au = a.to_u32()
+                    let inv = 255u32 * (255u32 - au)
+                    let rt = rgba[kat].to_u32() * au + inv
+                    let gt = rgba[kat + 1u64].to_u32() * au + inv
+                    let bt = rgba[kat + 2u64].to_u32() * au + inv
+                    let r = (rt + 1u32 + (rt >> 8u32)) >> 8u32
+                    let g = (gt + 1u32 + (gt >> 8u32)) >> 8u32
+                    let b = (bt + 1u32 + (bt >> 8u32)) >> 8u32
+                    out_s[i + k] = ((19595u32 * r + 38470u32 * g + 7471u32 * b + 32768u32) >> 16u32).to_u8()
+                }
+            }
+        }
+        i += 4u64
+    }
+    while i < count {
+        let at = i * 4u64
+        let a = rgba[at + 3u64]
+        if a == 255u8 {
+            let r = rgba[at].to_u32()
+            let g = rgba[at + 1u64].to_u32()
+            let b = rgba[at + 2u64].to_u32()
+            out_s[i] = ((19595u32 * r + 38470u32 * g + 7471u32 * b + 32768u32) >> 16u32).to_u8()
+        } else if a == 0u8 {
+            out_s[i] = 255u8
+        } else {
+            let au = a.to_u32()
+            let inv = 255u32 * (255u32 - au)
+            let rt = rgba[at].to_u32() * au + inv
+            let gt = rgba[at + 1u64].to_u32() * au + inv
+            let bt = rgba[at + 2u64].to_u32() * au + inv
+            let r = (rt + 1u32 + (rt >> 8u32)) >> 8u32
+            let g = (gt + 1u32 + (gt >> 8u32)) >> 8u32
+            let b = (bt + 1u32 + (bt >> 8u32)) >> 8u32
+            out_s[i] = ((19595u32 * r + 38470u32 * g + 7471u32 * b + 32768u32) >> 16u32).to_u8()
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn verify_rgba(width: u64, height: u64, rgba: [u8], expected: str, dark_hex: str, light_hex: str) -> qr.core.VerificationReport {
+    let luma = rgba_to_luma(width, height, rgba)
+    verify_luma(width, height, luma.view_of(), expected, dark_hex, light_hex)
+}
+
+pub fn verify_matrix(matrix: qr.core.QrMatrix, expected: str, dark_hex: str, light_hex: str) -> qr.core.VerificationReport {
+    let contrast = qr.core.contrast_ratio(dark_hex, light_hex)
+    if expected.is_empty() || matrix.size == 0u64 {
+        return unscannable(contrast, "")
+    }
+    let quiet = 4u64
+    let ppm = 4u64
+    let total_modules = matrix.size + quiet * 2u64
+    let width = total_modules * ppm
+    let height = width
+    let luma = std.Vec.filled<u8>(width * height, 255u8)
+    let mods: [bool] = matrix.modules
+    let size = matrix.size
+    for my in 0..size {
+        let mrow = my * size
+        let sy = (my + quiet) * ppm
+        for mx in 0..size {
+            if !mods[mrow + mx] { continue }
+            let sx = (mx + quiet) * ppm
+            for dy in 0..ppm {
+                let row = (sy + dy) * width + sx
+                luma[row] = 0u8
+                luma[row + 1u64] = 0u8
+                luma[row + 2u64] = 0u8
+                luma[row + 3u64] = 0u8
+            }
+        }
+    }
+    verify_luma(width, height, luma.view_of(), expected, dark_hex, light_hex)
+}

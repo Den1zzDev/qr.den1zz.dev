@@ -1,0 +1,1051 @@
+/// Local QR Studio HTTP server: static site, vector API, and scan verifier.
+///
+/// Optimized Blood implementation:
+/// - Preloaded in-memory static asset cache (zero Fs.exists/Fs.read syscalls per request)
+/// - Startup RFC 1952 gzip pre-compression via std.compress.deflate + std.hash.crc32
+/// - Strong xxh64 ETags + 304 Not Modified responses
+/// - Non-blocking std.sys.Poll (epoll/kqueue) concurrent HTTP/1.1 Keep-Alive reactor
+/// - Zero-copy static sends via single-syscall std.sys.Net.send_vectored2 (writev/sendmsg)
+/// - Zero-copy JSON/base64 request parsing and direct Bytes JSON emission
+namespace qr.server
+
+pub struct ApiFailure {
+    message: str
+}
+
+priv fn parse_wifi_auth(s: str) -> qr.core.WifiAuth {
+    if std.text.eq_ignore_ascii_case(s, "wep") { .Wep }
+    else if std.text.eq_ignore_ascii_case(s, "nopass") { .Nopass }
+    else { .Wpa }
+}
+
+priv fn parse_currency(s: str) -> qr.core.CryptoCurrency {
+    if std.text.eq_ignore_ascii_case(s, "ethereum") { .Ethereum }
+    else if std.text.eq_ignore_ascii_case(s, "solana") { .Solana }
+    else if std.text.eq_ignore_ascii_case(s, "monero") { .Monero }
+    else if std.text.eq_ignore_ascii_case(s, "litecoin") { .Litecoin }
+    else { .Bitcoin }
+}
+
+priv fn parse_module_shape(s: str) -> qr.core.ModuleShape {
+    if std.text.eq_ignore_ascii_case(s, "square") { .Square }
+    else if std.text.eq_ignore_ascii_case(s, "smooth") { .Smooth }
+    else if std.text.eq_ignore_ascii_case(s, "dots") { .Dots }
+    else { .Classy }
+}
+
+priv fn parse_eye_frame(s: str) -> qr.core.EyeFrameShape {
+    if std.text.eq_ignore_ascii_case(s, "square") { .Square }
+    else if std.text.eq_ignore_ascii_case(s, "circle") { .Circle }
+    else { .Rounded }
+}
+
+priv fn parse_eye_dot(s: str) -> qr.core.EyeDotShape {
+    if std.text.eq_ignore_ascii_case(s, "square") { .Square }
+    else if std.text.eq_ignore_ascii_case(s, "rounded") { .Rounded }
+    else { .Circle }
+}
+
+priv fn parse_ecc(s: Option<str>) -> qr.core.EccLevel {
+    match s {
+        .Some(v) => {
+            if std.text.eq_ignore_ascii_case(v, "l") { .L }
+            else if std.text.eq_ignore_ascii_case(v, "m") { .M }
+            else if std.text.eq_ignore_ascii_case(v, "q") { .Q }
+            else if std.text.eq_ignore_ascii_case(v, "h") { .H }
+            else { .Auto }
+        }
+        .None => .Auto,
+    }
+}
+
+priv fn parse_logo_shape(s: str) -> qr.core.LogoMaskShape {
+    if std.text.eq_ignore_ascii_case(s, "square") { .Square }
+    else if std.text.eq_ignore_ascii_case(s, "circle") { .Circle }
+    else { .Rounded }
+}
+
+priv fn fallback_option(value: str) -> Option<str> {
+    if value.is_empty() { .None } else { .Some(value.clone()) }
+}
+
+priv fn optional_color_field(c: std.json.Cursor, key: str, fallback: str) -> Option<str> fails { std.json.Bad } {
+    let field = c.opt_field(key)?
+    match field {
+        .Some(f) => {
+            match f.kind()? {
+                .Null => .None,
+                .Str => .Some(f.as_str()?),
+                _ => fallback_option(fallback),
+            }
+        }
+        .None => fallback_option(fallback),
+    }
+}
+
+priv fn parse_vector_config(cfg: std.json.Cursor) -> qr.core.VectorRenderConfig fails { std.json.Bad } {
+    let scale = cfg.opt_f64("scale")? ?? 20.0
+    let margin_modules = cfg.opt_u64("margin_modules")? ?? 4u64
+    let module_shape = parse_module_shape(cfg.opt_str("module_shape")? ?? "classy")
+    let eye_frame_shape = parse_eye_frame(cfg.opt_str("eye_frame_shape")? ?? "rounded")
+    let eye_dot_shape = parse_eye_dot(cfg.opt_str("eye_dot_shape")? ?? "circle")
+    let code_color = cfg.opt_str("code_color")? ?? "#000000"
+    let eye_color = optional_color_field(cfg, "eye_color", "#000000")?
+    let eye_dot_color = optional_color_field(cfg, "eye_dot_color", "#008b99")?
+    let bg_color = optional_color_field(cfg, "bg_color", "#ffffff")?
+    let alt_text = optional_color_field(cfg, "alt_text", "QR Code")?
+
+    let gradient: Option<qr.core.GradientConfig> = match cfg.opt_field("gradient")? {
+        .Some(g) => {
+            match g.kind()? {
+                .Null => .None,
+                .Object => {
+                    let kind = g.opt_str("type")? ?? "linear"
+                    let start_color = g.opt_str("color_start")? ?? "#000000"
+                    let end_color = g.opt_str("color_end")? ?? "#00f0ff"
+                    if std.text.eq_ignore_ascii_case(kind, "radial") {
+                        .Some(qr.core.GradientConfig.Radial { color_start: start_color, color_end: end_color })
+                    } else {
+                        .Some(qr.core.GradientConfig.Linear {
+                            angle: g.opt_f64("angle")? ?? 45.0
+                            color_start: start_color
+                            color_end: end_color
+                        })
+                    }
+                }
+                _ => .None,
+            }
+        }
+        .None => .None,
+    }
+
+    let logo: Option<qr.core.LogoConfig> = match cfg.opt_field("logo")? {
+        .Some(l) => {
+            match l.kind()? {
+                .Null => .None,
+                .Object => .Some(qr.core.LogoConfig {
+                    data_url: l.opt_str("data_url")? ?? ""
+                    shape: parse_logo_shape(l.opt_str("shape")? ?? "rounded")
+                    scale_percent: l.opt_f64("scale_percent")? ?? 22.0
+                }),
+                _ => .None,
+            }
+        }
+        .None => .None,
+    }
+
+    let cta: Option<qr.core.CtaBannerConfig> = match cfg.opt_field("cta")? {
+        .Some(c) => {
+            match c.kind()? {
+                .Null => .None,
+                .Object => .Some(qr.core.CtaBannerConfig {
+                    text: c.opt_str("text")? ?? ""
+                    font_size: c.opt_f64("font_size")? ?? 18.0
+                    color: c.opt_str("color")? ?? "#ffffff"
+                }),
+                _ => .None,
+            }
+        }
+        .None => .None,
+    }
+
+    qr.core.VectorRenderConfig {
+        scale
+        margin_modules
+        module_shape
+        eye_frame_shape
+        eye_dot_shape
+        code_color
+        gradient
+        eye_color
+        eye_dot_color
+        bg_color
+        logo
+        cta
+        alt_text
+    }
+}
+
+priv fn parse_payload(p: std.json.Cursor) -> qr.core.Payload fails { std.json.Bad, qr.server.ApiFailure } {
+    let kind = p.opt_str("type")? ?? ""
+    if std.text.eq_ignore_ascii_case(kind, "url") {
+        qr.core.Payload.Url {
+            url: p.opt_str("url")? ?? ""
+            strip_tracking: p.opt_bool("strip_tracking")? ?? false
+        }
+    } else if std.text.eq_ignore_ascii_case(kind, "text") {
+        qr.core.Payload.Text { text: p.opt_str("text")? ?? "" }
+    } else if std.text.eq_ignore_ascii_case(kind, "wifi") {
+        qr.core.Payload.Wifi {
+            ssid: p.opt_str("ssid")? ?? ""
+            password: p.opt_str("password")? ?? ""
+            auth_type: parse_wifi_auth(p.opt_str("auth_type")? ?? "WPA")
+            hidden: p.opt_bool("hidden")? ?? false
+        }
+    } else if std.text.eq_ignore_ascii_case(kind, "vcard") {
+        qr.core.Payload.VCard {
+            first_name: p.opt_str("first_name")? ?? ""
+            last_name: p.opt_str("last_name")? ?? ""
+            phone: p.opt_str("phone")? ?? ""
+            email: p.opt_str("email")? ?? ""
+            organization: p.opt_str("organization")? ?? ""
+            title: p.opt_str("title")? ?? ""
+            url: p.opt_str("url")? ?? ""
+            note: p.opt_str("note")? ?? ""
+        }
+    } else if std.text.eq_ignore_ascii_case(kind, "email") {
+        qr.core.Payload.Email {
+            to: p.opt_str("to")? ?? ""
+            subject: p.opt_str("subject")? ?? ""
+            body: p.opt_str("body")? ?? ""
+        }
+    } else if std.text.eq_ignore_ascii_case(kind, "phone") {
+        qr.core.Payload.Phone { number: p.opt_str("number")? ?? "" }
+    } else if std.text.eq_ignore_ascii_case(kind, "geo") {
+        qr.core.Payload.Geo {
+            latitude: p.opt_f64("latitude")? ?? 0.0
+            longitude: p.opt_f64("longitude")? ?? 0.0
+            query: p.opt_str("query")? ?? ""
+        }
+    } else if std.text.eq_ignore_ascii_case(kind, "crypto") {
+        qr.core.Payload.Crypto {
+            currency: parse_currency(p.opt_str("currency")? ?? "Bitcoin")
+            address: p.opt_str("address")? ?? ""
+            amount: p.opt_str("amount")? ?? ""
+            message: p.opt_str("message")? ?? ""
+            label: p.opt_str("label")? ?? ""
+        }
+    } else {
+        fail ApiFailure { message: "Unknown payload type." }
+    }
+}
+
+priv fn generate_vector_bytes(body: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad, qr.core.EncodeError, qr.server.ApiFailure } {
+    let root = std.json.Cursor.new(body)
+    let payload_cursor = root.field("payload")?
+    let payload = parse_payload(payload_cursor)?
+    let config = match root.opt_field("config")? {
+        .Some(cfg) => parse_vector_config(cfg)?
+        .None => qr.core.VectorRenderConfig.default()
+    }
+    let ecc = parse_ecc(root.opt_str("ecc")?)
+    let sanitized = payload.sanitize()
+    if sanitized.content.is_empty() {
+        fail ApiFailure { message: "The payload is empty." }
+    }
+    let overlay: qr.core.Overlay = if config.logo is .Some { .Image } else { .None }
+    let matrix = qr.core.encode(sanitized.content, ecc, overlay)?
+    let svg = qr.core.render_svg(matrix, config)
+    out.clear()
+    out.reserve(svg.len() + svg.len() / 8u64 + 192u64)
+    out.push_bytes(b"{\"svg\":")
+    std.json.push_str(mut out, svg)
+    out.push_bytes(b",\"content\":")
+    std.json.push_str(mut out, sanitized.content)
+    out.push_bytes(b",\"raw_bytes\":")
+    out.push_u64(sanitized.raw_bytes)
+    out.push_bytes(b",\"cleaned_bytes\":")
+    out.push_u64(sanitized.cleaned_bytes)
+    out.push_bytes(b",\"stripped_count\":")
+    out.push_u64(sanitized.stripped_params_count)
+    out.push_byte('}')
+}
+
+pub fn generate_vector_api(body: str) -> str fails { qr.server.ApiFailure } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let src: [u8] = body
+    let result: Result<(), qr.server.ApiFailure> = try {
+        generate_vector_bytes(src, mut out)?
+        .Ok(())
+    } catch {
+        std.json.Bad { .. } => .Err(ApiFailure { message: "Invalid JSON request." }),
+        qr.core.EncodeError { message } => .Err(ApiFailure { message }),
+        ApiFailure { message } => .Err(ApiFailure { message }),
+    }
+    match result {
+        .Ok(()) => std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "{}" }
+        .Err(e) => fail e
+    }
+}
+
+priv fn strip_data_url_slice(value: str) -> [u8] {
+    let bytes: [u8] = value
+    let len = bytes.len()
+    if len >= 5u64 && bytes[0u64] == 'd' && bytes[1u64] == 'a' && bytes[2u64] == 't' && bytes[3u64] == 'a' && bytes[4u64] == ':' {
+        let comma = std.bytes.find_byte(bytes, 5u64, len, ',')
+        if comma < len {
+            return bytes[comma + 1u64..len]
+        }
+    }
+    let start: u64 = 0u64
+    let end = len
+    while start < end && bytes[start] <= ' ' { start += 1u64 }
+    while end > start && bytes[end - 1u64] <= ' ' { end -= 1u64 }
+    bytes[start..end]
+}
+
+priv fn verify_bytes(body: [u8], mut out: std.bytes.Bytes) fails { std.json.Bad, qr.server.ApiFailure } {
+    let root = std.json.Cursor.new(body)
+    let image_text = root.opt_str("image_base64")? ?? ""
+    let expected = root.opt_str("expected_payload")? ?? ""
+    let dark = root.opt_str("dark_color")? ?? "#000000"
+    let light = root.opt_str("light_color")? ?? "#FFFFFF"
+    if image_text.is_empty() { fail ApiFailure { message: "image_base64 is required." } }
+    let stripped = strip_data_url_slice(image_text)
+    let decoded = try {
+        std.enc.base64_decode_vec(stripped, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail ApiFailure { message: "Invalid base64 image." },
+    }
+    let header: [u8; 16] = [0u8; 16]
+    let probe = image.abi.c_probe(decoded.view_of(), 32_000_000u32, mut header)
+    if probe != 0i32 {
+        fail ApiFailure { message: "Failed to decode image." }
+    }
+    let w = std.bytes.load_u32_le(header, 0u64)
+    let h = std.bytes.load_u32_le(header, 4u64)
+    let pixels: Vec<u8> = []
+    let _ = try {
+        image.decode_into(decoded.view_of(), image.Caps.default(), mut pixels)?
+    } catch {
+        image.Error.Malformed => fail ApiFailure { message: "Failed to decode image." },
+        image.Error.PixelLimit => fail ApiFailure { message: "Image exceeds decode limits." },
+        image.Error.Unsupported => fail ApiFailure { message: "Unsupported image format." },
+    }
+    let report = qr.core.verify_rgba(w.to_u64(), h.to_u64(), pixels.view_of(), expected, dark, light)
+    let status: [u8] = match report.status {
+        .Verified => b"\"Verified\""
+        .Uncertain => b"\"Uncertain\""
+        .Unscannable => b"\"Unscannable\""
+    }
+    out.clear()
+    out.reserve(192u64 + expected.len() + report.reason.len())
+    out.push_bytes(b"{\"status\":")
+    out.push_bytes(status)
+    out.push_bytes(b",\"decoded_content\":")
+    match report.decoded_content {
+        .Some(s) => std.json.push_str(mut out, s)
+        .None => out.push_bytes(b"null")
+    }
+    out.push_bytes(b",\"contrast_ratio\":")
+    if std.f64.is_finite(report.contrast_ratio) {
+        let tmp = ""
+        std.text.push_f64_trimmed(mut tmp, report.contrast_ratio, 6u8)
+        out.push_str(tmp)
+    } else {
+        out.push_bytes(b"0")
+    }
+    out.push_bytes(b",\"is_contrast_acceptable\":")
+    if report.is_contrast_acceptable { out.push_bytes(b"true") } else { out.push_bytes(b"false") }
+    out.push_bytes(b",\"reason\":")
+    std.json.push_str(mut out, report.reason)
+    out.push_byte('}')
+}
+
+pub fn verify_api(body: str) -> str fails { qr.server.ApiFailure } {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let src: [u8] = body
+    let result: Result<(), qr.server.ApiFailure> = try {
+        verify_bytes(src, mut out)?
+        .Ok(())
+    } catch {
+        std.json.Bad { .. } => .Err(ApiFailure { message: "Invalid JSON request." }),
+        ApiFailure { message } => .Err(ApiFailure { message }),
+    }
+    match result {
+        .Ok(()) => std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "{}" }
+        .Err(e) => fail e
+    }
+}
+
+// ---- RFC 1952 gzip & in-memory static asset cache ----
+
+priv fn gzip_bytes(raw: [u8]) -> Vec<u8> {
+    let deflated = std.compress.deflate.deflate_level(raw, 6u8)
+    let crc = std.hash.crc32(raw)
+    let out = std.bytes.Bytes.with_capacity(18u64 + deflated.len())
+    out.push_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff")
+    out.push_bytes(deflated.view_of())
+    out.push_u32_le(crc)
+    out.push_u32_le(raw.len().to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct CachedAsset {
+    raw: Vec<u8>
+    gzip: Vec<u8>
+    etag: str
+    content_type: str
+}
+
+priv fn content_type_for(path: str) -> str {
+    if path.ends_with(".html") { "text/html; charset=utf-8" }
+    else if path.ends_with(".css") { "text/css; charset=utf-8" }
+    else if path.ends_with(".js") { "text/javascript; charset=utf-8" }
+    else if path.ends_with(".wasm") { "application/wasm" }
+    else if path.ends_with(".json") { "application/json; charset=utf-8" }
+    else if path.ends_with(".webmanifest") { "application/manifest+json; charset=utf-8" }
+    else if path.ends_with(".svg") { "image/svg+xml" }
+    else if path.ends_with(".png") { "image/png" }
+    else if path.ends_with(".woff2") { "font/woff2" }
+    else if path.ends_with(".xml") { "application/xml; charset=utf-8" }
+    else if path.ends_with(".txt") { "text/plain; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+priv fn is_compressible(path: str) -> bool {
+    path.ends_with(".html")
+        || path.ends_with(".css")
+        || path.ends_with(".js")
+        || path.ends_with(".wasm")
+        || path.ends_with(".json")
+        || path.ends_with(".webmanifest")
+        || path.ends_with(".svg")
+        || path.ends_with(".xml")
+        || path.ends_with(".txt")
+}
+
+priv fn load_dir_into_cache(dir: str, url_prefix: str, mut cache: Map<str, qr.server.CachedAsset>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        let fs_path = "${dir}/${entry.name}"
+        let url_path = "${url_prefix}/${entry.name}"
+        if entry.kind == std.sys.FileKind.Dir {
+            load_dir_into_cache(fs_path, url_path, mut cache)
+        } else if entry.kind == std.sys.FileKind.File {
+            let raw = std.sys.Fs.read(fs_path) catch { _ => continue }
+            let hash = std.hash.xxh64(raw.view_of(), 0u64)
+            let etag = "\"${std.text.fmt_hex_u64(hash, 16u64)}\""
+            let gzip: Vec<u8> = if is_compressible(url_path) && raw.len() >= 128u64 {
+                let gz = gzip_bytes(raw.view_of())
+                if gz.len() < raw.len() { gz } else { [] }
+            } else {
+                []
+            }
+            let content_type = content_type_for(url_path)
+            cache.insert(move url_path, CachedAsset { raw, gzip, etag, content_type })
+        }
+    }
+}
+
+priv fn load_asset_cache(dist: str) -> Map<str, qr.server.CachedAsset> needs { std.sys.Fs } {
+    let cache: Map<str, CachedAsset> = Map.new()
+    load_dir_into_cache(dist, "", mut cache)
+    cache
+}
+
+// ---- HTTP/1.1 parsing & zero-copy response headers ----
+
+priv struct ParsedHead {
+    method_start: u64
+    method_end: u64
+    path_start: u64
+    path_end: u64
+    header_end: u64
+    content_length: u64
+    keep_alive: bool
+    accept_gzip: bool
+    etag_start: u64
+    etag_end: u64
+}
+
+priv fn find_header_value(head: [u8], needle_lower: [u8]) -> (u64, u64) {
+    let n = head.len()
+    let m = needle_lower.len()
+    let at = std.bytes.find_byte(head, 0u64, n, '\n')
+    while at < n {
+        let line_start = at + 1u64
+        if line_start >= n { break }
+        let line_end = std.bytes.find_byte(head, line_start, n, '\n')
+        let trimmed_end = if line_end > line_start && head[line_end - 1u64] == '\r' { line_end - 1u64 } else { line_end }
+        if trimmed_end - line_start >= m {
+            let matched = true
+            for i in 0..m {
+                if std.text.ascii_lower(head[line_start + i]) != needle_lower[i] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                let v_start = line_start + m
+                while v_start < trimmed_end && (head[v_start] == ' ' || head[v_start] == '\t') {
+                    v_start += 1u64
+                }
+                let v_end = trimmed_end
+                while v_end > v_start && (head[v_end - 1u64] == ' ' || head[v_end - 1u64] == '\t') {
+                    v_end -= 1u64
+                }
+                return (v_start, v_end)
+            }
+        }
+        at = line_end
+    }
+    (0u64, 0u64)
+}
+
+priv fn contains_ci_bytes(hay: [u8], needle_lower: [u8]) -> bool {
+    let n = hay.len()
+    let m = needle_lower.len()
+    if m == 0u64 || n < m { return false }
+    let limit = n - m
+    for i in 0..=limit {
+        let ok = true
+        for j in 0..m {
+            if std.text.ascii_lower(hay[i + j]) != needle_lower[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn parse_u64_bytes(bs: [u8]) -> u64 {
+    let val: u64 = 0u64
+    for b in bs {
+        if b < '0' || b > '9' { break }
+        val = val.wrapping_mul(10u64).wrapping_add((b - '0').to_u64())
+    }
+    val
+}
+
+priv fn parse_head(head: [u8], header_end: u64) -> Option<qr.server.ParsedHead> {
+    let line_end = std.bytes.find_byte(head, 0u64, header_end, '\r')
+    let sp1 = std.bytes.find_byte(head, 0u64, line_end, ' ')
+    if sp1 >= line_end || sp1 == 0u64 { return .None }
+    let target_start = sp1 + 1u64
+    let sp2 = std.bytes.find_byte(head, target_start, line_end, ' ')
+    if sp2 <= target_start { return .None }
+    let q = std.bytes.find_byte(head, target_start, sp2, '?')
+    let path_end = q
+
+    let version_bytes = if sp2 < line_end { head[sp2 + 1u64..line_end] } else { b"" }
+    let is_http10 = version_bytes.len() >= 8u64 && version_bytes[7u64] == '0'
+
+    let cl_range = find_header_value(head[0u64..header_end], b"content-length:")
+    let content_length = if cl_range.1 > cl_range.0 { parse_u64_bytes(head[cl_range.0..cl_range.1]) } else { 0u64 }
+
+    let conn_range = find_header_value(head[0u64..header_end], b"connection:")
+    let keep_alive = if conn_range.1 > conn_range.0 {
+        let cv = head[conn_range.0..conn_range.1]
+        if contains_ci_bytes(cv, b"close") { false }
+        else if contains_ci_bytes(cv, b"keep-alive") { true }
+        else { !is_http10 }
+    } else {
+        !is_http10
+    }
+
+    let ae_range = find_header_value(head[0u64..header_end], b"accept-encoding:")
+    let accept_gzip = ae_range.1 > ae_range.0 && contains_ci_bytes(head[ae_range.0..ae_range.1], b"gzip")
+
+    let inm_range = find_header_value(head[0u64..header_end], b"if-none-match:")
+    .Some(ParsedHead {
+        method_start: 0u64
+        method_end: sp1
+        path_start: target_start
+        path_end
+        header_end
+        content_length
+        keep_alive
+        accept_gzip
+        etag_start: inm_range.0
+        etag_end: inm_range.1
+    })
+}
+
+priv fn bytes_eq_ascii_ci(a: [u8], b_upper: [u8]) -> bool {
+    if a.len() != b_upper.len() { return false }
+    for i in 0..b_upper.len() {
+        if std.text.ascii_upper(a[i]) != b_upper[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    std.bytes.cmp(a, b) == std.Ordering.Equal
+}
+
+priv fn write_http_head(
+    mut out: std.bytes.Bytes,
+    status: u16,
+    content_type: str,
+    content_len: u64,
+    keep_alive: bool,
+    gzip_encoded: bool,
+    etag: str,
+) {
+    out.clear()
+    match status {
+        200u16 => out.push_bytes(b"HTTP/1.1 200 OK\r\n")
+        204u16 => out.push_bytes(b"HTTP/1.1 204 No Content\r\n")
+        304u16 => out.push_bytes(b"HTTP/1.1 304 Not Modified\r\n")
+        400u16 => out.push_bytes(b"HTTP/1.1 400 Bad Request\r\n")
+        404u16 => out.push_bytes(b"HTTP/1.1 404 Not Found\r\n")
+        405u16 => out.push_bytes(b"HTTP/1.1 405 Method Not Allowed\r\n")
+        500u16 => out.push_bytes(b"HTTP/1.1 500 Internal Server Error\r\n")
+        _ => out.push_bytes(b"HTTP/1.1 200 OK\r\n")
+    }
+    if !content_type.is_empty() {
+        out.push_bytes(b"Content-Type: ")
+        out.push_str(content_type)
+        out.push_bytes(b"\r\n")
+    }
+    if status != 304u16 {
+        out.push_bytes(b"Content-Length: ")
+        out.push_u64(content_len)
+        out.push_bytes(b"\r\n")
+    }
+    if gzip_encoded {
+        out.push_bytes(b"Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n")
+    }
+    if !etag.is_empty() {
+        out.push_bytes(b"ETag: ")
+        out.push_str(etag)
+        out.push_bytes(b"\r\n")
+    }
+    if keep_alive { out.push_bytes(b"Connection: keep-alive\r\n") } else { out.push_bytes(b"Connection: close\r\n") }
+    out.push_bytes(b"Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n\r\n")
+}
+
+// ---- Non-blocking epoll/kqueue Keep-Alive reactor ----
+
+const LISTENER_TOKEN: u64 = 0u64
+const MAX_REQUEST_BYTES: u64 = 16_000_000u64
+
+priv struct Conn {
+    token: u64
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx_head: std.bytes.Bytes
+    tx_dyn_body: std.bytes.Bytes
+    tx_static_key: str
+    tx_static_gzip: bool
+    tx_use_static: bool
+    tx_sent: u64
+    tx_total: u64
+    writing: bool
+    keep_alive: bool
+    close_after_write: bool
+}
+
+priv fn queue_response(
+    mut c: qr.server.Conn,
+    status: u16,
+    content_type: str,
+    dyn_body: [u8],
+    head_only: bool,
+    keep_alive: bool,
+    etag: str,
+) {
+    let body_len = dyn_body.len()
+    write_http_head(mut c.tx_head, status, content_type, body_len, keep_alive, false, etag)
+    c.tx_use_static = false
+    c.tx_static_gzip = false
+    if head_only {
+        c.tx_dyn_body.clear()
+    }
+    let send_body_len = if head_only { 0u64 } else { c.tx_dyn_body.len() }
+    c.tx_sent = 0u64
+    c.tx_total = c.tx_head.len() + send_body_len
+    c.writing = true
+    c.keep_alive = keep_alive
+    c.close_after_write = !keep_alive
+}
+
+priv fn prepare_response(
+    mut c: qr.server.Conn,
+    cache: Map<str, qr.server.CachedAsset>,
+    parsed: qr.server.ParsedHead,
+    consumed: u64,
+) {
+    let head = c.rx.view_range(0u64, parsed.header_end)
+    let method_slice = head[parsed.method_start..parsed.method_end]
+    let path_slice = head[parsed.path_start..parsed.path_end]
+    let head_only = bytes_eq_ascii_ci(method_slice, b"HEAD")
+    let is_get = head_only || bytes_eq_ascii_ci(method_slice, b"GET")
+    let is_post = bytes_eq_ascii_ci(method_slice, b"POST")
+    let is_options = bytes_eq_ascii_ci(method_slice, b"OPTIONS")
+    let keep = parsed.keep_alive
+
+    if is_options {
+        c.tx_dyn_body.clear()
+        write_http_head(mut c.tx_head, 204u16, "text/plain; charset=utf-8", 0u64, keep, false, "")
+        c.tx_use_static = false
+        c.tx_sent = 0u64
+        c.tx_total = c.tx_head.len()
+        c.writing = true
+        c.keep_alive = keep
+        c.close_after_write = !keep
+        c.rx.consume(consumed)
+        return
+    }
+    if is_get && bytes_eq(path_slice, b"/health") {
+        c.tx_dyn_body.clear()
+        c.tx_dyn_body.push_bytes(b"OK")
+        queue_response(mut c, 200u16, "text/plain; charset=utf-8", b"OK", head_only, keep, "")
+        c.rx.consume(consumed)
+        return
+    }
+    if is_post && bytes_eq(path_slice, b"/api/generate/vector") {
+        let body_start = parsed.header_end + 4u64
+        let body = c.rx.view_range(body_start, body_start + parsed.content_length)
+        let ok = try {
+            generate_vector_bytes(body, mut c.tx_dyn_body)?
+            true
+        } catch {
+            std.json.Bad { .. } => {
+                c.tx_dyn_body.clear()
+                c.tx_dyn_body.push_bytes(b"Invalid JSON request.")
+                false
+            }
+            qr.core.EncodeError { message } => {
+                c.tx_dyn_body.clear()
+                c.tx_dyn_body.push_str(message)
+                false
+            }
+            ApiFailure { message } => {
+                c.tx_dyn_body.clear()
+                c.tx_dyn_body.push_str(message)
+                false
+            }
+        }
+        let status: u16 = if ok { 200u16 } else { 400u16 }
+        let ct = if ok { "application/json; charset=utf-8" } else { "text/plain; charset=utf-8" }
+        write_http_head(mut c.tx_head, status, ct, c.tx_dyn_body.len(), keep, false, "")
+        if head_only { c.tx_dyn_body.clear() }
+        c.tx_use_static = false
+        c.tx_sent = 0u64
+        c.tx_total = c.tx_head.len() + c.tx_dyn_body.len()
+        c.writing = true
+        c.keep_alive = keep
+        c.close_after_write = !keep
+        c.rx.consume(consumed)
+        return
+    }
+    if is_post && bytes_eq(path_slice, b"/api/verify") {
+        let body_start = parsed.header_end + 4u64
+        let body = c.rx.view_range(body_start, body_start + parsed.content_length)
+        let ok = try {
+            verify_bytes(body, mut c.tx_dyn_body)?
+            true
+        } catch {
+            std.json.Bad { .. } => {
+                c.tx_dyn_body.clear()
+                c.tx_dyn_body.push_bytes(b"Invalid JSON request.")
+                false
+            }
+            ApiFailure { message } => {
+                c.tx_dyn_body.clear()
+                c.tx_dyn_body.push_str(message)
+                false
+            }
+        }
+        let status: u16 = if ok { 200u16 } else { 400u16 }
+        let ct = if ok { "application/json; charset=utf-8" } else { "text/plain; charset=utf-8" }
+        write_http_head(mut c.tx_head, status, ct, c.tx_dyn_body.len(), keep, false, "")
+        if head_only { c.tx_dyn_body.clear() }
+        c.tx_use_static = false
+        c.tx_sent = 0u64
+        c.tx_total = c.tx_head.len() + c.tx_dyn_body.len()
+        c.writing = true
+        c.keep_alive = keep
+        c.close_after_write = !keep
+        c.rx.consume(consumed)
+        return
+    }
+    if !is_get {
+        c.tx_dyn_body.clear()
+        c.tx_dyn_body.push_bytes(b"Method not allowed")
+        queue_response(mut c, 405u16, "text/plain; charset=utf-8", b"Method not allowed", head_only, keep, "")
+        c.rx.consume(consumed)
+        return
+    }
+
+    // Static asset lookup from in-memory cache (zero syscalls, zero body copy).
+    let path_str = try { std.text.from_utf8_slice(path_slice)? } catch { std.Malformed { .. } => "" }
+    let safe = !path_str.contains("..") && !path_str.contains("\\")
+    let lookup_key: str = if path_str.is_empty() || path_str == "/" { "/index.html" } else { path_str }
+    let resolved_key = if safe && cache.contains(lookup_key) {
+        lookup_key.clone()
+    } else if safe && (lookup_key.find(".") ?? lookup_key.len()) >= lookup_key.len() && cache.contains("/index.html") {
+        "/index.html"
+    } else {
+        ""
+    }
+    if !resolved_key.is_empty() {
+        match cache.get_view(resolved_key) {
+            .Some(asset) => {
+                // ETag 304 Not Modified fast path.
+                let inm_match = if parsed.etag_end > parsed.etag_start {
+                    let inm = head[parsed.etag_start..parsed.etag_end]
+                    let etag_b: [u8] = asset.etag
+                    bytes_eq(inm, etag_b)
+                } else {
+                    false
+                }
+                if inm_match {
+                    c.tx_dyn_body.clear()
+                    write_http_head(mut c.tx_head, 304u16, asset.content_type, 0u64, keep, false, asset.etag)
+                    c.tx_use_static = false
+                    c.tx_sent = 0u64
+                    c.tx_total = c.tx_head.len()
+                    c.writing = true
+                    c.keep_alive = keep
+                    c.close_after_write = !keep
+                    c.rx.consume(consumed)
+                    return
+                }
+                let use_gz = parsed.accept_gzip && asset.gzip.len() > 0u64
+                let body_len = if use_gz { asset.gzip.len() } else { asset.raw.len() }
+                write_http_head(mut c.tx_head, 200u16, asset.content_type, body_len, keep, use_gz, asset.etag)
+                c.tx_static_key = move resolved_key
+                c.tx_static_gzip = use_gz
+                c.tx_use_static = !head_only && body_len > 0u64
+                c.tx_sent = 0u64
+                c.tx_total = c.tx_head.len() + (if head_only { 0u64 } else { body_len })
+                c.writing = true
+                c.keep_alive = keep
+                c.close_after_write = !keep
+                c.rx.consume(consumed)
+                return
+            }
+            .None => ()
+        }
+    }
+    c.tx_dyn_body.clear()
+    c.tx_dyn_body.push_bytes(b"Not found")
+    queue_response(mut c, 404u16, "text/plain; charset=utf-8", b"Not found", head_only, keep, "")
+    c.rx.consume(consumed)
+}
+
+/// Flushes pending response bytes using single-syscall `send_vectored2` (`writev`/`sendmsg`).
+/// Returns `true` when the connection should stay open, `false` when it should be closed.
+priv fn flush_conn(mut c: qr.server.Conn, cache: Map<str, qr.server.CachedAsset>) -> bool needs { std.sys.Net } {
+    let head_len = c.tx_head.len()
+    let static_body: [u8] = if c.tx_use_static {
+        match cache.get_view(c.tx_static_key) {
+            .Some(asset) => if c.tx_static_gzip { asset.gzip.view_of() } else { asset.raw.view_of() }
+            .None => b""
+        }
+    } else {
+        c.tx_dyn_body.view_of()
+    }
+    let body_len = if c.tx_use_static { static_body.len() } else { c.tx_dyn_body.len() }
+    let full_total = head_len + body_len
+    if c.tx_total < full_total {
+        full_total = c.tx_total
+    }
+    while c.tx_sent < full_total {
+        let sent = if c.tx_sent < head_len {
+            let h = c.tx_head.view_range(c.tx_sent, head_len)
+            let b = if full_total > head_len { static_body[0u64..full_total - head_len] } else { b"" }
+            try { std.sys.Net.send_vectored2(c.fd, h, b)? } catch {
+                e => {
+                    if e.kind == std.sys.IoKind.WouldBlock { return true }
+                    return false
+                }
+            }
+        } else {
+            let b_off = c.tx_sent - head_len
+            let b = static_body[b_off..full_total - head_len]
+            try { std.sys.Net.send_vectored2(c.fd, b"", b)? } catch {
+                e => {
+                    if e.kind == std.sys.IoKind.WouldBlock { return true }
+                    return false
+                }
+            }
+        }
+        if sent == 0u64 { return false }
+        c.tx_sent += sent
+    }
+    // Finished writing this response.
+    c.writing = false
+    c.tx_use_static = false
+    c.tx_sent = 0u64
+    c.tx_total = 0u64
+    !c.close_after_write
+}
+
+/// Attempts to parse and serve queued pipelined/complete requests on `c`.
+/// Returns `true` to keep connection open, `false` to close.
+priv fn drive_conn(mut c: qr.server.Conn, cache: Map<str, qr.server.CachedAsset>) -> bool needs { std.sys.Net } {
+    loop {
+        if c.writing {
+            if !flush_conn(mut c, cache) { return false }
+            if c.writing { return true }
+        }
+        if c.rx.len() == 0u64 { return true }
+        let at = std.bytes.find(c.rx.view_of(), 0u64, c.rx.len(), b"\r\n\r\n")
+        if at >= c.rx.len() { return true }
+        let parsed_opt = parse_head(c.rx.view_of(), at)
+        let .Some(parsed) = parsed_opt else {
+            c.tx_dyn_body.clear()
+            c.tx_dyn_body.push_bytes(b"Bad request")
+            queue_response(mut c, 400u16, "text/plain; charset=utf-8", b"Bad request", false, false, "")
+            c.rx.clear()
+            continue
+        }
+        let need = at + 4u64 + parsed.content_length
+        if need > MAX_REQUEST_BYTES {
+            c.tx_dyn_body.clear()
+            c.tx_dyn_body.push_bytes(b"Request too large")
+            queue_response(mut c, 400u16, "text/plain; charset=utf-8", b"Request too large", false, false, "")
+            c.rx.clear()
+            continue
+        }
+        if c.rx.len() < need { return true }
+        prepare_response(mut c, cache, parsed, need)
+    }
+}
+
+priv fn read_conn(mut c: qr.server.Conn) -> bool needs { std.sys.Net } {
+    loop {
+        if c.rx.len() >= MAX_REQUEST_BYTES { return false }
+        let n = try { std.sys.Net.recv_upto(c.fd, mut c.rx, 65536u64)? } catch {
+            e => {
+                if e.kind == std.sys.IoKind.WouldBlock { return true }
+                return false
+            }
+        }
+        if n == 0u64 { return false }
+        if std.bytes.find(c.rx.view_of(), 0u64, c.rx.len(), b"\r\n\r\n") < c.rx.len() {
+            return true
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let port_value = match std.sys.Env.var("PORT") {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? 4321u64
+        .None => 4321u64
+    }
+    let port = std.num.clamp(port_value, 0u64, 65535u64).to_u16()
+    let dist = std.sys.Env.var("DIST_DIR") ?? "packages/qr-frontend/dist".clone()
+    let cache = load_asset_cache(dist)
+
+    let listener = std.sys.Net.listen(
+        std.sys.SocketAddr.unspecified(port),
+        std.sys.ListenOptions { backlog: 512i32 },
+    ) catch {
+        e => {
+            std.sys.Stdio.eprintln("qr-server: could not listen on port ${port}: ${e}")
+            return 1u8
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+    let poller = std.sys.Poll.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("qr-server: could not open poller: ${e}")
+            return 1u8
+        }
+    }
+    let read_interest = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    let write_interest = std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    let _ = try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER_TOKEN }, read_interest)
+
+    std.sys.Stdio.eprintln("qr-server: listening on http://127.0.0.1:${port} serving ${dist} (${cache.len()} cached assets)")
+
+    let conns: Vec<Conn> = std.Vec.new_linear<Conn>()
+    let token_to_slot: Map<u64, u64> = Map.new()
+    let next_token: u64 = 1u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+    let running = true
+    while running {
+        let count = std.sys.Poll.wait(mut poller, mut events, .None) catch {
+            e => {
+                std.sys.Stdio.eprintln("qr-server: poll failed: ${e}")
+                continue
+            }
+        }
+        for i in 0..count {
+            let ev = events[i]
+            let tok = ev.token.raw
+            if tok == LISTENER_TOKEN {
+                loop {
+                    let fd = std.sys.Net.accept_nonblocking(listener) catch {
+                        e => {
+                            if e.kind == std.sys.IoKind.WouldBlock { break }
+                            break
+                        }
+                    }
+                    let ctok = next_token
+                    next_token += 1u64
+                    let reg_ok = try {
+                        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: ctok }, read_interest)?
+                        true
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("qr-server: register failed: ${e}")
+                            false
+                        }
+                    }
+                    if !reg_ok {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    let slot = std.Vec.len_linear(conns)
+                    std.Vec.push_linear(mut conns, Conn {
+                        token: ctok
+                        fd
+                        rx: std.bytes.Bytes.with_capacity(2048u64)
+                        tx_head: std.bytes.Bytes.with_capacity(512u64)
+                        tx_dyn_body: std.bytes.Bytes.new()
+                        tx_static_key: ""
+                        tx_static_gzip: false
+                        tx_use_static: false
+                        tx_sent: 0u64
+                        tx_total: 0u64
+                        writing: false
+                        keep_alive: true
+                        close_after_write: false
+                    })
+                    token_to_slot.insert(ctok, slot)
+                }
+                continue
+            }
+
+            let maybe_slot = token_to_slot.remove(tok)
+            let .Some(slot) = maybe_slot else { continue }
+            let conn = try { conns.swap_remove(slot)? } catch { _ => continue }
+            let len_after = std.Vec.len_linear(conns)
+            if slot < len_after {
+                let moved_tok = std.Vec.view_linear(conns)[slot].token
+                token_to_slot.insert(moved_tok, slot)
+            }
+            let alive = true
+            let was_writing = conn.writing
+            if ev.error {
+                alive = false
+            } else if conn.writing {
+                alive = drive_conn(mut conn, cache)
+            } else if ev.readable {
+                alive = read_conn(mut conn)
+                if alive {
+                    alive = drive_conn(mut conn, cache)
+                }
+            } else if ev.hangup {
+                alive = false
+            }
+            if !alive {
+                let _ = try std.sys.Poll.deregister_fd(mut poller, conn.fd.borrow())
+                std.sys.Net.close_quiet(move conn.fd)
+            } else {
+                if conn.writing != was_writing {
+                    let want = if conn.writing { write_interest } else { read_interest }
+                    let _ = try std.sys.Poll.modify_fd(mut poller, conn.fd.borrow(), std.sys.Token { raw: tok }, want)
+                }
+                let new_slot = std.Vec.len_linear(conns)
+                std.Vec.push_linear(mut conns, move conn)
+                token_to_slot.insert(tok, new_slot)
+            }
+        }
+    }
+    std.Vec.drain_with(move conns) { move c => std.sys.Net.close_quiet(move c.fd) }
+    let _ = try std.sys.Poll.close(mut poller)
+    0u8
+}

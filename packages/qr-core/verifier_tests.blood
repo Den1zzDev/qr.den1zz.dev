@@ -1,0 +1,31 @@
+namespace qr.core
+
+test "empty payload is unscannable" {
+    let luma: Vec<u8> = []
+    let report = qr.core.verify_luma(10u64, 10u64, luma.view_of(), "", "#000000", "#FFFFFF")
+    assert report.status == qr.core.ScanStatus.Unscannable
+    assert report.decoded_content is .None
+}
+
+test "generated matrices are scannable" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let report = qr.core.verify_matrix(m, "https://den1zz.dev", "#000000", "#FFFFFF")
+    assert report.status == qr.core.ScanStatus.Verified
+    assert report.decoded_content == .Some("https://den1zz.dev")
+    assert report.is_contrast_acceptable
+}
+
+test "low contrast is reported as uncertain" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let report = qr.core.verify_matrix(m, "https://den1zz.dev", "#999999", "#FFFFFF")
+    assert report.status is .Uncertain
+    assert !report.is_contrast_acceptable
+    assert report.decoded_content == .Some("https://den1zz.dev")
+}
+
+test "wrong expected payload is uncertain" {
+    let m = qr.core.encode("hello", .L, .None)?
+    let report = qr.core.verify_matrix(m, "goodbye", "#000000", "#FFFFFF")
+    assert report.status is .Uncertain
+    assert report.decoded_content == .Some("hello")
+}

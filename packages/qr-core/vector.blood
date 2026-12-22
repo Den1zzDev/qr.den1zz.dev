@@ -1,0 +1,962 @@
+/// SVG rendering of QR matrices.
+///
+/// Optimized Blood implementation:
+/// - Writes the entire SVG document into a single pre-sized std.bytes.Bytes buffer
+/// - Zero-copy transfer to owned str via Bytes.into_str
+/// - Fixed-point 2-decimal formatter (no temporary strings per coordinate)
+/// - Pre-formatted shape arc/edge fragments outside module loops
+/// - Padded flat active-module grid for branchless neighbor lookups
+namespace qr.core
+
+@derive(Eq, Copy)
+pub enum ModuleShape { Square, Smooth, Dots, Classy }
+
+@derive(Eq, Copy)
+pub enum EyeFrameShape { Square, Rounded, Circle }
+
+@derive(Eq, Copy)
+pub enum EyeDotShape { Square, Rounded, Circle }
+
+@derive(Eq, Copy)
+pub enum LogoMaskShape { Square, Rounded, Circle }
+
+pub enum GradientConfig {
+    Linear { angle: f64, color_start: str, color_end: str }
+    Radial { color_start: str, color_end: str }
+}
+
+pub struct LogoConfig {
+    pub data_url: str
+    pub shape: qr.core.LogoMaskShape = .Rounded
+    pub scale_percent: f64 = 22.0
+}
+
+pub struct CtaBannerConfig {
+    pub text: str
+    pub font_size: f64 = 18.0
+    pub color: str = "#ffffff"
+}
+
+pub struct VectorRenderConfig {
+    pub scale: f64 = 20.0
+    pub margin_modules: u64 = 4u64
+    pub module_shape: qr.core.ModuleShape = .Classy
+    pub eye_frame_shape: qr.core.EyeFrameShape = .Rounded
+    pub eye_dot_shape: qr.core.EyeDotShape = .Circle
+    pub code_color: str = "#000000"
+    pub gradient: Option<qr.core.GradientConfig> = .None
+    pub eye_color: Option<str> = .Some("#000000")
+    pub eye_dot_color: Option<str> = .Some("#008b99")
+    pub bg_color: Option<str> = .Some("#ffffff")
+    pub logo: Option<qr.core.LogoConfig> = .None
+    pub cta: Option<qr.core.CtaBannerConfig> = .None
+    pub alt_text: Option<str> = .Some("QR Code")
+}
+
+pub fn VectorRenderConfig.default() -> qr.core.VectorRenderConfig {
+    VectorRenderConfig {}
+}
+
+const DIGIT_PAIRS: [u8; 200] = [
+    '0', '0', '0', '1', '0', '2', '0', '3', '0', '4', '0', '5', '0', '6', '0', '7', '0', '8', '0', '9',
+    '1', '0', '1', '1', '1', '2', '1', '3', '1', '4', '1', '5', '1', '6', '1', '7', '1', '8', '1', '9',
+    '2', '0', '2', '1', '2', '2', '2', '3', '2', '4', '2', '5', '2', '6', '2', '7', '2', '8', '2', '9',
+    '3', '0', '3', '1', '3', '2', '3', '3', '3', '4', '3', '5', '3', '6', '3', '7', '3', '8', '3', '9',
+    '4', '0', '4', '1', '4', '2', '4', '3', '4', '4', '4', '5', '4', '6', '4', '7', '4', '8', '4', '9',
+    '5', '0', '5', '1', '5', '2', '5', '3', '5', '4', '5', '5', '5', '6', '5', '7', '5', '8', '5', '9',
+    '6', '0', '6', '1', '6', '2', '6', '3', '6', '4', '6', '5', '6', '6', '6', '7', '6', '8', '6', '9',
+    '7', '0', '7', '1', '7', '2', '7', '3', '7', '4', '7', '5', '7', '6', '7', '7', '7', '8', '7', '9',
+    '8', '0', '8', '1', '8', '2', '8', '3', '8', '4', '8', '5', '8', '6', '8', '7', '8', '8', '8', '9',
+    '9', '0', '9', '1', '9', '2', '9', '3', '9', '4', '9', '5', '9', '6', '9', '7', '9', '8', '9', '9',
+]
+
+@inline
+priv fn push_cents(mut out: std.bytes.Bytes, cents: u64) {
+    let whole = cents / 100u64
+    let frac = (cents - whole * 100u64) * 2u64
+    out.push_u64(whole)
+    out.push_byte('.')
+    out.push_byte(DIGIT_PAIRS[frac])
+    out.push_byte(DIGIT_PAIRS[frac + 1u64])
+}
+
+@inline
+priv fn push_f2(mut out: std.bytes.Bytes, value: f64) {
+    if std.f64.is_finite(value) && std.f64.abs(value) < 1_000_000_000_000.0 {
+        let neg = value < 0.0
+        let abs_v = if neg { -value } else { value }
+        let cents = (abs_v * 100.0 + 0.5).to_u64()
+        if neg { out.push_byte('-') }
+        push_cents(mut out, cents)
+    } else {
+        let s = std.text.fmt_f64_fixed(value, 2u64)
+        out.push_str(s)
+    }
+}
+
+priv fn fmt_f2(value: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    push_f2(mut b, value)
+    std.bytes.Bytes.into_str(move b) catch { std.Malformed { .. } => "0.00" }
+}
+
+priv fn format_coord_table(padding: f64, scale: f64, count: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(fmt_f2(padding + i.to_f64() * scale))
+    }
+    out
+}
+
+priv fn format_width_table(scale: f64, count: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(count + 1u64)
+    for i in 0..=count {
+        out.push(fmt_f2(i.to_f64() * scale))
+    }
+    out
+}
+
+struct CtaLayout {
+    has_text: bool
+    text: str
+    height: f64
+    font_size: f64
+}
+
+priv fn cta_hidden() -> qr.core.CtaLayout {
+    CtaLayout { has_text: false, text: "", height: 0.0, font_size: 0.0 }
+}
+
+priv fn cta_layout(cta: qr.core.CtaBannerConfig, qr_width: f64, scale: f64) -> qr.core.CtaLayout {
+    let text = std.text.ascii_upper_str(cta.text.trim())
+    if text.is_empty() { return cta_hidden() }
+    let factor = qr_width / 340.0
+    let font_size = cta.font_size * factor
+    if font_size < 10.0 { font_size = 10.0 }
+    let height = scale * 3.2
+    let font_height = font_size * 2.2
+    if height < font_height { height = font_height }
+    CtaLayout { has_text: true, text, height, font_size }
+}
+
+@derive(Copy)
+struct LogoGeometry {
+    pixel_size: f64
+    center_x: f64
+    center_y: f64
+    radius: f64
+    x: f64
+    y: f64
+    inset: f64
+}
+
+priv fn logo_geometry(logo: qr.core.LogoConfig, size: u64, scale: f64, padding: f64) -> qr.core.LogoGeometry {
+    let percent = std.num.clamp(logo.scale_percent, 15.0, 30.0) / 100.0
+    let pixel_size = std.f64.round(size.to_f64() * scale * percent)
+    let center_x = padding + (size.to_f64() * scale) / 2.0
+    let center_y = center_x
+    let radius = pixel_size / 2.0
+    LogoGeometry {
+        pixel_size,
+        center_x,
+        center_y,
+        radius,
+        x: center_x - radius,
+        y: center_y - radius,
+        inset: scale * 0.4,
+    }
+}
+
+priv fn inside_logo(geo: qr.core.LogoGeometry, shape: qr.core.LogoMaskShape, module_x: u64, module_y: u64, padding: f64, scale: f64) -> bool {
+    let cx = padding + module_x.to_f64() * scale + scale / 2.0
+    let cy = padding + module_y.to_f64() * scale + scale / 2.0
+    let dx = cx - geo.center_x
+    let dy = cy - geo.center_y
+    match shape {
+        .Circle => dx * dx + dy * dy <= geo.radius * geo.radius,
+        .Rounded => {
+            let corner_radius = scale * 0.8
+            let ax = std.f64.abs(dx)
+            let ay = std.f64.abs(dy)
+            if ax > geo.radius || ay > geo.radius {
+                false
+            } else if ax <= geo.radius - corner_radius || ay <= geo.radius - corner_radius {
+                true
+            } else {
+                let vx = ax - (geo.radius - corner_radius)
+                let vy = ay - (geo.radius - corner_radius)
+                vx * vx + vy * vy <= corner_radius * corner_radius
+            }
+        }
+        .Square => std.f64.abs(dx) <= geo.radius && std.f64.abs(dy) <= geo.radius,
+    }
+}
+
+/// Builds a `(size + 2) * (size + 2)` byte grid with a 1-module zero border so
+/// neighbor lookups never branch on matrix bounds or recompute finder/logo checks.
+priv fn build_active_grid(
+    matrix: qr.core.QrMatrix,
+    geo: Option<qr.core.LogoGeometry>,
+    logo_shape: qr.core.LogoMaskShape,
+    padding: f64,
+    scale: f64,
+) -> Vec<u8> {
+    let size = matrix.size
+    let stride = size + 2u64
+    let grid = std.Vec.filled<u8>(stride * stride, 0u8)
+    let far = size.saturating_sub(FINDER_SIZE)
+    let mods: [bool] = matrix.modules
+    match geo {
+        .None => {
+            for y in 0..size {
+                let row = y * size
+                let grow = (y + 1u64) * stride + 1u64
+                let in_finder_y_top = y < FINDER_SIZE
+                let in_finder_y_bot = y >= far
+                for x in 0..size {
+                    if !mods[row + x] { continue }
+                    if (in_finder_y_top && (x < FINDER_SIZE || x >= far)) || (in_finder_y_bot && x < FINDER_SIZE) {
+                        continue
+                    }
+                    grid[grow + x] = 1u8
+                }
+            }
+        }
+        .Some(g) => {
+            for y in 0..size {
+                let row = y * size
+                let grow = (y + 1u64) * stride + 1u64
+                let in_finder_y_top = y < FINDER_SIZE
+                let in_finder_y_bot = y >= far
+                for x in 0..size {
+                    if !mods[row + x] { continue }
+                    if (in_finder_y_top && (x < FINDER_SIZE || x >= far)) || (in_finder_y_bot && x < FINDER_SIZE) {
+                        continue
+                    }
+                    if inside_logo(g, logo_shape, x, y, padding, scale) { continue }
+                    grid[grow + x] = 1u8
+                }
+            }
+        }
+    }
+    grid
+}
+
+@inline
+priv fn push_circle_b(mut out: std.bytes.Bytes, cx: f64, cy: f64, radius: f64) {
+    let d = 2.0 * radius
+    out.push_bytes(b"M ")
+    push_f2(mut out, cx - radius)
+    out.push_byte(' ')
+    push_f2(mut out, cy)
+    out.push_bytes(b" a ")
+    push_f2(mut out, radius)
+    out.push_byte(' ')
+    push_f2(mut out, radius)
+    out.push_bytes(b" 0 1 0 ")
+    push_f2(mut out, d)
+    out.push_bytes(b" 0 a ")
+    push_f2(mut out, radius)
+    out.push_byte(' ')
+    push_f2(mut out, radius)
+    out.push_bytes(b" 0 1 0 -")
+    push_f2(mut out, d)
+    out.push_bytes(b" 0 Z ")
+}
+
+priv fn push_rounded_path_b(
+    mut out: std.bytes.Bytes,
+    x: f64,
+    y: f64,
+    scale: f64,
+    tl: f64,
+    tr: f64,
+    br: f64,
+    bl: f64,
+    s_scale: str,
+    s_r: str,
+    s_sr: str,
+    s_s2r: str,
+    s_arc_tr: str,
+    s_arc_br: str,
+    s_arc_bl: str,
+    s_arc_tl: str,
+    s_sq_tail: str,
+) {
+    if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
+        out.push_bytes(b"M ")
+        push_f2(mut out, x)
+        out.push_byte(' ')
+        push_f2(mut out, y)
+        out.push_str(s_sq_tail)
+        return
+    }
+    out.push_bytes(b"M ")
+    if tl > 0.0 {
+        push_f2(mut out, x + tl)
+    } else {
+        push_f2(mut out, x)
+    }
+    out.push_byte(' ')
+    push_f2(mut out, y)
+    out.push_bytes(b" h ")
+    let top_s = if tl > 0.0 && tr > 0.0 { s_s2r } else if tl > 0.0 || tr > 0.0 { s_sr } else { s_scale }
+    out.push_str(top_s)
+    if tr > 0.0 { out.push_str(s_arc_tr) }
+    out.push_bytes(b" v ")
+    let right_s = if tr > 0.0 && br > 0.0 { s_s2r } else if tr > 0.0 || br > 0.0 { s_sr } else { s_scale }
+    out.push_str(right_s)
+    if br > 0.0 { out.push_str(s_arc_br) }
+    out.push_bytes(b" h -")
+    let bot_s = if br > 0.0 && bl > 0.0 { s_s2r } else if br > 0.0 || bl > 0.0 { s_sr } else { s_scale }
+    out.push_str(bot_s)
+    if bl > 0.0 { out.push_str(s_arc_bl) }
+    out.push_bytes(b" v -")
+    let left_s = if bl > 0.0 && tl > 0.0 { s_s2r } else if bl > 0.0 || tl > 0.0 { s_sr } else { s_scale }
+    out.push_str(left_s)
+    if tl > 0.0 { out.push_str(s_arc_tl) }
+    out.push_bytes(b" Z ")
+    let _ = s_r
+}
+
+/// Renders `matrix` as a standalone SVG document.
+pub fn render_svg(matrix: qr.core.QrMatrix, config: qr.core.VectorRenderConfig) -> str {
+    let size = matrix.size
+    let scale = config.scale
+    let padding = config.margin_modules.to_f64() * scale
+    let qr_width = size.to_f64() * scale + 2.0 * padding
+
+    let cta = match config.cta {
+        .Some(c) => cta_layout(c, qr_width, scale),
+        .None => cta_hidden(),
+    }
+    let full_height = qr_width + cta.height
+
+    let logo_shape = match config.logo {
+        .Some(l) => l.shape,
+        .None => LogoMaskShape.Square,
+    }
+    let geo: Option<qr.core.LogoGeometry> = match config.logo {
+        .Some(l) => .Some(logo_geometry(l, size, scale, padding)),
+        .None => .None,
+    }
+
+    let logo_extra: u64 = match config.logo {
+        .Some(l) => l.data_url.len() + 256u64,
+        .None => 0u64,
+    }
+    let cap_per_mod: u64 = match config.module_shape {
+        .Square => 8u64,
+        .Dots => 28u64,
+        .Smooth => 44u64,
+        .Classy => 36u64,
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64 + size * size * cap_per_mod + logo_extra)
+
+    // SVG header and title.
+    out.push_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 ")
+    push_f2(mut out, qr_width)
+    out.push_byte(' ')
+    push_f2(mut out, full_height)
+    out.push_bytes(b"\" width=\"")
+    push_f2(mut out, qr_width)
+    out.push_bytes(b"\" height=\"")
+    push_f2(mut out, full_height)
+    out.push_bytes(b"\" shape-rendering=\"geometricPrecision\"><title>")
+    match config.alt_text {
+        .Some(t) => out.push_str(t),
+        .None => out.push_bytes(b"QR Code"),
+    }
+    out.push_bytes(b"</title>")
+
+    // Optional <defs> (gradient and/or logo clipPath).
+    let has_grad = config.gradient is .Some
+    if has_grad || geo is .Some {
+        out.push_bytes(b"<defs>")
+        match config.gradient {
+            .Some(g) => {
+                match g {
+                    .Radial { color_start, color_end } => {
+                        let center_y = ((qr_width / 2.0) / full_height) * 100.0
+                        out.push_bytes(b"<radialGradient id=\"qr-grad\" cx=\"50%\" cy=\"")
+                        push_f2(mut out, center_y)
+                        out.push_bytes(b"%\" r=\"50.00%\"><stop offset=\"0%\" stop-color=\"")
+                        out.push_str(color_start)
+                        out.push_bytes(b"\"/><stop offset=\"100%\" stop-color=\"")
+                        out.push_str(color_end)
+                        out.push_bytes(b"\"/></radialGradient>")
+                    }
+                    .Linear { angle, color_start, color_end } => {
+                        let radians = (angle - 90.0) * (3.141592653589793 / 180.0)
+                        let center_x = qr_width / 2.0
+                        let center_y = qr_width / 2.0
+                        let radius = (qr_width / 2.0) * 1.4142135623730951
+                        let cos_r = std.f64.cos(radians) * radius
+                        let sin_r = std.f64.sin(radians) * radius
+                        let x1 = std.num.clamp(((center_x - cos_r) / qr_width) * 100.0, 0.0, 100.0)
+                        let y1 = std.num.clamp(((center_y - sin_r) / full_height) * 100.0, 0.0, 100.0)
+                        let x2 = std.num.clamp(((center_x + cos_r) / qr_width) * 100.0, 0.0, 100.0)
+                        let y2 = std.num.clamp(((center_y + sin_r) / full_height) * 100.0, 0.0, 100.0)
+                        out.push_bytes(b"<linearGradient id=\"qr-grad\" x1=\"")
+                        push_f2(mut out, x1)
+                        out.push_bytes(b"%\" y1=\"")
+                        push_f2(mut out, y1)
+                        out.push_bytes(b"%\" x2=\"")
+                        push_f2(mut out, x2)
+                        out.push_bytes(b"%\" y2=\"")
+                        push_f2(mut out, y2)
+                        out.push_bytes(b"%\"><stop offset=\"0%\" stop-color=\"")
+                        out.push_str(color_start)
+                        out.push_bytes(b"\"/><stop offset=\"100%\" stop-color=\"")
+                        out.push_str(color_end)
+                        out.push_bytes(b"\"/></linearGradient>")
+                    }
+                }
+            }
+            .None => ()
+        }
+        match geo {
+            .Some(logo) => {
+                let inner_radius = std.num.max(logo.radius - logo.inset, 0.0)
+                let inner_size = std.num.max(logo.pixel_size - 2.0 * logo.inset, 0.0)
+                let inner_x = logo.x + logo.inset
+                let inner_y = logo.y + logo.inset
+                match logo_shape {
+                    .Circle => {
+                        out.push_bytes(b"<clipPath id=\"logo-clip\"><circle cx=\"")
+                        push_f2(mut out, logo.center_x)
+                        out.push_bytes(b"\" cy=\"")
+                        push_f2(mut out, logo.center_y)
+                        out.push_bytes(b"\" r=\"")
+                        push_f2(mut out, inner_radius)
+                        out.push_bytes(b"\"/></clipPath>")
+                    }
+                    .Rounded => {
+                        let corner_radius = scale * 0.6
+                        out.push_bytes(b"<clipPath id=\"logo-clip\"><rect x=\"")
+                        push_f2(mut out, inner_x)
+                        out.push_bytes(b"\" y=\"")
+                        push_f2(mut out, inner_y)
+                        out.push_bytes(b"\" width=\"")
+                        push_f2(mut out, inner_size)
+                        out.push_bytes(b"\" height=\"")
+                        push_f2(mut out, inner_size)
+                        out.push_bytes(b"\" rx=\"")
+                        push_f2(mut out, corner_radius)
+                        out.push_bytes(b"\" ry=\"")
+                        push_f2(mut out, corner_radius)
+                        out.push_bytes(b"\"/></clipPath>")
+                    }
+                    .Square => {
+                        out.push_bytes(b"<clipPath id=\"logo-clip\"><rect x=\"")
+                        push_f2(mut out, inner_x)
+                        out.push_bytes(b"\" y=\"")
+                        push_f2(mut out, inner_y)
+                        out.push_bytes(b"\" width=\"")
+                        push_f2(mut out, inner_size)
+                        out.push_bytes(b"\" height=\"")
+                        push_f2(mut out, inner_size)
+                        out.push_bytes(b"\"/></clipPath>")
+                    }
+                }
+            }
+            .None => ()
+        }
+        out.push_bytes(b"</defs>")
+    }
+
+    // Background rect.
+    match config.bg_color {
+        .Some(background) => {
+            out.push_bytes(b"<rect width=\"")
+            push_f2(mut out, qr_width)
+            out.push_bytes(b"\" height=\"")
+            push_f2(mut out, full_height)
+            out.push_bytes(b"\" fill=\"")
+            out.push_str(background)
+            out.push_bytes(b"\"/>")
+        }
+        .None => ()
+    }
+
+    // Body modules path.
+    let active = build_active_grid(matrix, geo, logo_shape, padding, scale)
+    let stride = size + 2u64
+    let body_fill: str = match config.gradient {
+        .Some(_) => "url(#qr-grad)"
+        .None => config.code_color.clone(),
+    }
+    let eye_fill: str = match config.eye_color {
+        .Some(c) => c.clone(),
+        .None => body_fill.clone(),
+    }
+    let eye_dot_fill: str = match config.eye_dot_color {
+        .Some(c) => c.clone(),
+        .None => eye_fill.clone(),
+    }
+
+    let path_start_len = out.len()
+    out.push_bytes(b"<path d=\"")
+    let d_start_len = out.len()
+
+    let s_scale = fmt_f2(scale)
+    let s_sq_tail = " h ${s_scale} v ${s_scale} h -${s_scale} Z "
+    let coords = format_coord_table(padding, scale, size)
+    let active_s: [u8] = active
+
+    match config.module_shape {
+        .Square => {
+            let v_tail = " v ${s_scale} h -"
+            let w_strs = format_width_table(scale, size)
+            for y in 0..size {
+                let grow = (y + 1u64) * stride + 1u64
+                let y_str = coords[y]
+                let x: u64 = 0u64
+                while x < size {
+                    if active_s[grow + x] == 0u8 {
+                        x += 1u64
+                        continue
+                    }
+                    let run_start = x
+                    while x < size && active_s[grow + x] != 0u8 {
+                        x += 1u64
+                    }
+                    let width_str = w_strs[x - run_start]
+                    out.push_bytes(b"M ")
+                    out.push_str(coords[run_start])
+                    out.push_byte(' ')
+                    out.push_str(y_str)
+                    out.push_bytes(b" h ")
+                    out.push_str(width_str)
+                    out.push_str(v_tail)
+                    out.push_str(width_str)
+                    out.push_bytes(b" Z ")
+                }
+            }
+        }
+        .Dots => {
+            let half = scale * 0.5
+            let d = 2.0 * half
+            let s_r = fmt_f2(half)
+            let s_d = fmt_f2(d)
+            let dot_tail = " a ${s_r} ${s_r} 0 1 0 ${s_d} 0 a ${s_r} ${s_r} 0 1 0 -${s_d} 0 Z "
+            let cy_coords = format_coord_table(padding + half, scale, size)
+            for y in 0..size {
+                let grow = (y + 1u64) * stride + 1u64
+                let cy_str = cy_coords[y]
+                for x in 0..size {
+                    if active_s[grow + x] == 0u8 { continue }
+                    out.push_bytes(b"M ")
+                    out.push_str(coords[x])
+                    out.push_byte(' ')
+                    out.push_str(cy_str)
+                    out.push_str(dot_tail)
+                }
+            }
+        }
+        .Smooth => {
+            let radius = scale * 0.45
+            let s_r = fmt_f2(radius)
+            let s_sr = fmt_f2(scale - radius)
+            let s_s2r = fmt_f2(scale - 2.0 * radius)
+            let s_arc_tr = " a ${s_r} ${s_r} 0 0 1 ${s_r} ${s_r}"
+            let s_arc_br = " a ${s_r} ${s_r} 0 0 1 -${s_r} ${s_r}"
+            let s_arc_bl = " a ${s_r} ${s_r} 0 0 1 -${s_r} -${s_r}"
+            let s_arc_tl = " a ${s_r} ${s_r} 0 0 1 ${s_r} -${s_r}"
+            for y in 0..size {
+                let y_pos = padding + y.to_f64() * scale
+                let grow = (y + 1u64) * stride + 1u64
+                for x in 0..size {
+                    let g = grow + x
+                    if active_s[g] == 0u8 { continue }
+                    let top = active_s[g - stride] != 0u8
+                    let right = active_s[g + 1u64] != 0u8
+                    let bottom = active_s[g + stride] != 0u8
+                    let left = active_s[g - 1u64] != 0u8
+                    let x_pos = padding + x.to_f64() * scale
+                    let tl = if top || left { 0.0 } else { radius }
+                    let tr = if top || right { 0.0 } else { radius }
+                    let br = if bottom || right { 0.0 } else { radius }
+                    let bl = if bottom || left { 0.0 } else { radius }
+                    push_rounded_path_b(
+                        mut out, x_pos, y_pos, scale, tl, tr, br, bl,
+                        s_scale, s_r, s_sr, s_s2r, s_arc_tr, s_arc_br, s_arc_bl, s_arc_tl, s_sq_tail,
+                    )
+                }
+            }
+        }
+        .Classy => {
+            let radius = scale * 0.5
+            let s_r = fmt_f2(radius)
+            let s_sr = fmt_f2(scale - radius)
+            let s_arc_br = " a ${s_r} ${s_r} 0 0 1 -${s_r} ${s_r}"
+            let s_arc_tl = " a ${s_r} ${s_r} 0 0 1 ${s_r} -${s_r}"
+            let x_r_coords = format_coord_table(padding + radius, scale, size)
+            let full_sq = " h ${s_scale} v ${s_scale} h -${s_scale} Z "
+            let tl_only = " h ${s_sr} v ${s_scale} h -${s_scale} v -${s_sr}${s_arc_tl} Z "
+            let br_only = " h ${s_scale} v ${s_sr}${s_arc_br} h -${s_sr} v -${s_scale} Z "
+            let tl_br = " h ${s_sr} v ${s_sr}${s_arc_br} h -${s_sr} v -${s_sr}${s_arc_tl} Z "
+            for y in 0..size {
+                let grow = (y + 1u64) * stride + 1u64
+                let y_str = coords[y]
+                for x in 0..size {
+                    let g = grow + x
+                    if active_s[g] == 0u8 { continue }
+                    let top = active_s[g - stride] != 0u8
+                    let right = active_s[g + 1u64] != 0u8
+                    let bottom = active_s[g + stride] != 0u8
+                    let left = active_s[g - 1u64] != 0u8
+                    out.push_bytes(b"M ")
+                    if !(left || right || top || bottom) {
+                        out.push_str(x_r_coords[x])
+                        out.push_byte(' ')
+                        out.push_str(y_str)
+                        out.push_str(tl_br)
+                    } else if !(left || top) {
+                        out.push_str(x_r_coords[x])
+                        out.push_byte(' ')
+                        out.push_str(y_str)
+                        out.push_str(tl_only)
+                    } else if !(right || bottom) {
+                        out.push_str(coords[x])
+                        out.push_byte(' ')
+                        out.push_str(y_str)
+                        out.push_str(br_only)
+                    } else {
+                        out.push_str(coords[x])
+                        out.push_byte(' ')
+                        out.push_str(y_str)
+                        out.push_str(full_sq)
+                    }
+                }
+            }
+        }
+    }
+
+    if out.len() > d_start_len {
+        if out.byte(out.len() - 1u64) == ' ' {
+            out.truncate(out.len() - 1u64)
+        }
+        out.push_bytes(b"\" fill=\"")
+        out.push_str(body_fill)
+        out.push_bytes(b"\"/>")
+    } else {
+        out.truncate(path_start_len)
+    }
+
+    // Finder eye frames.
+    let far = size.saturating_sub(7u64)
+    let finders: [(u64, u64); 3] = [(0u64, 0u64), (far, 0u64), (0u64, far)]
+    let frame_size = 7.0 * scale
+
+    out.push_bytes(b"<path fill-rule=\"evenodd\" d=\"")
+    for finder in finders {
+        let origin_x = padding + finder.0.to_f64() * scale
+        let origin_y = padding + finder.1.to_f64() * scale
+        match config.eye_frame_shape {
+            .Circle => {
+                let cx = origin_x + frame_size / 2.0
+                let cy = origin_y + frame_size / 2.0
+                push_circle_b(mut out, cx, cy, frame_size / 2.0)
+                push_circle_b(mut out, cx, cy, frame_size / 2.0 - scale)
+            }
+            .Rounded => {
+                let r = scale * 1.8
+                let ir = scale * 0.8
+                let st = frame_size - 2.0 * r
+                let ist = (frame_size - 2.0 * scale) - 2.0 * ir
+                out.push_bytes(b"M ")
+                push_f2(mut out, origin_x + r)
+                out.push_byte(' ')
+                push_f2(mut out, origin_y)
+                out.push_bytes(b" h ")
+                push_f2(mut out, st)
+                out.push_bytes(b" a ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" 0 0 1 ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" v ")
+                push_f2(mut out, st)
+                out.push_bytes(b" a ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" 0 0 1 -")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" h -")
+                push_f2(mut out, st)
+                out.push_bytes(b" a ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" 0 0 1 -")
+                push_f2(mut out, r)
+                out.push_bytes(b" -")
+                push_f2(mut out, r)
+                out.push_bytes(b" v -")
+                push_f2(mut out, st)
+                out.push_bytes(b" a ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" 0 0 1 ")
+                push_f2(mut out, r)
+                out.push_bytes(b" -")
+                push_f2(mut out, r)
+                out.push_bytes(b" Z M ")
+                push_f2(mut out, origin_x + scale + ir)
+                out.push_byte(' ')
+                push_f2(mut out, origin_y + scale)
+                out.push_bytes(b" h ")
+                push_f2(mut out, ist)
+                out.push_bytes(b" a ")
+                push_f2(mut out, ir)
+                out.push_byte(' ')
+                push_f2(mut out, ir)
+                out.push_bytes(b" 0 0 1 ")
+                push_f2(mut out, ir)
+                out.push_byte(' ')
+                push_f2(mut out, ir)
+                out.push_bytes(b" v ")
+                push_f2(mut out, ist)
+                out.push_bytes(b" a ")
+                push_f2(mut out, ir)
+                out.push_byte(' ')
+                push_f2(mut out, ir)
+                out.push_bytes(b" 0 0 1 -")
+                push_f2(mut out, ir)
+                out.push_byte(' ')
+                push_f2(mut out, ir)
+                out.push_bytes(b" h -")
+                push_f2(mut out, ist)
+                out.push_bytes(b" a ")
+                push_f2(mut out, ir)
+                out.push_byte(' ')
+                push_f2(mut out, ir)
+                out.push_bytes(b" 0 0 1 -")
+                push_f2(mut out, ir)
+                out.push_bytes(b" -")
+                push_f2(mut out, ir)
+                out.push_bytes(b" v -")
+                push_f2(mut out, ist)
+                out.push_bytes(b" a ")
+                push_f2(mut out, ir)
+                out.push_byte(' ')
+                push_f2(mut out, ir)
+                out.push_bytes(b" 0 0 1 ")
+                push_f2(mut out, ir)
+                out.push_bytes(b" -")
+                push_f2(mut out, ir)
+                out.push_bytes(b" Z ")
+            }
+            .Square => {
+                let inner_size = frame_size - 2.0 * scale
+                out.push_bytes(b"M ")
+                push_f2(mut out, origin_x)
+                out.push_byte(' ')
+                push_f2(mut out, origin_y)
+                out.push_bytes(b" h ")
+                push_f2(mut out, frame_size)
+                out.push_bytes(b" v ")
+                push_f2(mut out, frame_size)
+                out.push_bytes(b" h -")
+                push_f2(mut out, frame_size)
+                out.push_bytes(b" Z M ")
+                push_f2(mut out, origin_x + scale)
+                out.push_byte(' ')
+                push_f2(mut out, origin_y + scale)
+                out.push_bytes(b" h ")
+                push_f2(mut out, inner_size)
+                out.push_bytes(b" v ")
+                push_f2(mut out, inner_size)
+                out.push_bytes(b" h -")
+                push_f2(mut out, inner_size)
+                out.push_bytes(b" Z ")
+            }
+        }
+    }
+    if out.byte(out.len() - 1u64) == ' ' { out.truncate(out.len() - 1u64) }
+    out.push_bytes(b"\" fill=\"")
+    out.push_str(eye_fill)
+    out.push_bytes(b"\"/>")
+
+    // Finder eye dots.
+    out.push_bytes(b"<path d=\"")
+    let dot_size = 3.0 * scale
+    for finder in finders {
+        let dot_x = padding + finder.0.to_f64() * scale + 2.0 * scale
+        let dot_y = padding + finder.1.to_f64() * scale + 2.0 * scale
+        match config.eye_dot_shape {
+            .Circle => {
+                push_circle_b(mut out, dot_x + dot_size / 2.0, dot_y + dot_size / 2.0, dot_size / 2.0)
+            }
+            .Rounded => {
+                let r = scale * 0.9
+                let st = dot_size - 2.0 * r
+                out.push_bytes(b"M ")
+                push_f2(mut out, dot_x + r)
+                out.push_byte(' ')
+                push_f2(mut out, dot_y)
+                out.push_bytes(b" h ")
+                push_f2(mut out, st)
+                out.push_bytes(b" a ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" 0 0 1 ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" v ")
+                push_f2(mut out, st)
+                out.push_bytes(b" a ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" 0 0 1 -")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" h -")
+                push_f2(mut out, st)
+                out.push_bytes(b" a ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" 0 0 1 -")
+                push_f2(mut out, r)
+                out.push_bytes(b" -")
+                push_f2(mut out, r)
+                out.push_bytes(b" v -")
+                push_f2(mut out, st)
+                out.push_bytes(b" a ")
+                push_f2(mut out, r)
+                out.push_byte(' ')
+                push_f2(mut out, r)
+                out.push_bytes(b" 0 0 1 ")
+                push_f2(mut out, r)
+                out.push_bytes(b" -")
+                push_f2(mut out, r)
+                out.push_bytes(b" Z ")
+            }
+            .Square => {
+                out.push_bytes(b"M ")
+                push_f2(mut out, dot_x)
+                out.push_byte(' ')
+                push_f2(mut out, dot_y)
+                out.push_bytes(b" h ")
+                push_f2(mut out, dot_size)
+                out.push_bytes(b" v ")
+                push_f2(mut out, dot_size)
+                out.push_bytes(b" h -")
+                push_f2(mut out, dot_size)
+                out.push_bytes(b" Z ")
+            }
+        }
+    }
+    if out.byte(out.len() - 1u64) == ' ' { out.truncate(out.len() - 1u64) }
+    out.push_bytes(b"\" fill=\"")
+    out.push_str(eye_dot_fill)
+    out.push_bytes(b"\"/>")
+
+    // Logo backdrop and image.
+    match geo {
+        .Some(logo) => {
+            let background: str = match config.bg_color {
+                .Some(c) => c,
+                .None => "#04070d",
+            }
+            match logo_shape {
+                .Circle => {
+                    out.push_bytes(b"<circle cx=\"")
+                    push_f2(mut out, logo.center_x)
+                    out.push_bytes(b"\" cy=\"")
+                    push_f2(mut out, logo.center_y)
+                    out.push_bytes(b"\" r=\"")
+                    push_f2(mut out, logo.radius)
+                    out.push_bytes(b"\" fill=\"")
+                    out.push_str(background)
+                    out.push_bytes(b"\"/>")
+                }
+                .Rounded => {
+                    let corner_radius = scale * 0.8
+                    out.push_bytes(b"<rect x=\"")
+                    push_f2(mut out, logo.x)
+                    out.push_bytes(b"\" y=\"")
+                    push_f2(mut out, logo.y)
+                    out.push_bytes(b"\" width=\"")
+                    push_f2(mut out, logo.pixel_size)
+                    out.push_bytes(b"\" height=\"")
+                    push_f2(mut out, logo.pixel_size)
+                    out.push_bytes(b"\" rx=\"")
+                    push_f2(mut out, corner_radius)
+                    out.push_bytes(b"\" ry=\"")
+                    push_f2(mut out, corner_radius)
+                    out.push_bytes(b"\" fill=\"")
+                    out.push_str(background)
+                    out.push_bytes(b"\"/>")
+                }
+                .Square => {
+                    out.push_bytes(b"<rect x=\"")
+                    push_f2(mut out, logo.x)
+                    out.push_bytes(b"\" y=\"")
+                    push_f2(mut out, logo.y)
+                    out.push_bytes(b"\" width=\"")
+                    push_f2(mut out, logo.pixel_size)
+                    out.push_bytes(b"\" height=\"")
+                    push_f2(mut out, logo.pixel_size)
+                    out.push_bytes(b"\" fill=\"")
+                    out.push_str(background)
+                    out.push_bytes(b"\"/>")
+                }
+            }
+            let inner_size = std.num.max(logo.pixel_size - 2.0 * logo.inset, 0.0)
+            let inner_x = logo.x + logo.inset
+            let inner_y = logo.y + logo.inset
+            match config.logo {
+                .Some(l) => {
+                    out.push_bytes(b"<image href=\"")
+                    out.push_str(l.data_url)
+                    out.push_bytes(b"\" x=\"")
+                    push_f2(mut out, inner_x)
+                    out.push_bytes(b"\" y=\"")
+                    push_f2(mut out, inner_y)
+                    out.push_bytes(b"\" width=\"")
+                    push_f2(mut out, inner_size)
+                    out.push_bytes(b"\" height=\"")
+                    push_f2(mut out, inner_size)
+                    out.push_bytes(b"\" preserveAspectRatio=\"xMidYMid slice\" clip-path=\"url(#logo-clip)\"/>")
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+
+    // Optional CTA banner.
+    if cta.has_text {
+        let text_y = qr_width + cta.height * 0.65
+        let cta_color: str = match config.cta {
+            .Some(c) => c.color,
+            .None => "#ffffff",
+        }
+        out.push_bytes(b"<text x=\"50%\" y=\"")
+        push_f2(mut out, text_y)
+        out.push_bytes(b"\" text-anchor=\"middle\" font-family=\"-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif\" font-size=\"")
+        push_f2(mut out, cta.font_size)
+        out.push_bytes(b"px\" font-weight=\"bold\" fill=\"")
+        out.push_str(cta_color)
+        out.push_bytes(b"\" letter-spacing=\"1.5\">")
+        out.push_str(cta.text)
+        out.push_bytes(b"</text>")
+    }
+
+    out.push_bytes(b"</svg>")
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+}

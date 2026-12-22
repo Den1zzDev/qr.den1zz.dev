@@ -1,0 +1,230 @@
+/// Rasterisation and PNG export for QR matrices and RGBA images.
+///
+/// Optimized Blood implementation:
+/// - Hardware/table CRC-32 via std.hash.crc32 / crc32_from intrinsic
+/// - Bulk slice copies via push_bytes / buf_copy_bytes (no byte-by-byte loops)
+/// - SIMD u8x32 pixel fills (8 RGBA pixels per store) + scanline copy_within memcpy
+/// - Precomputed module edge coordinates (no f64.round per run)
+namespace qr.core
+
+pub struct RgbaImage {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+}
+
+pub const PNG_SIGNATURE: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+
+@inline
+priv fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_be(v)
+}
+
+@inline
+priv fn crc32_parts(a: [u8], b: [u8]) -> u32 {
+    std.hash.crc32_from(std.hash.crc32(a), b)
+}
+
+priv fn append_chunk(mut out: std.bytes.Bytes, kind: [u8; 4], data: [u8]) {
+    let kind_slice: [u8] = kind
+    push_u32_be(mut out, data.len().to_u32())
+    out.push_bytes(kind_slice)
+    out.push_bytes(data)
+    push_u32_be(mut out, crc32_parts(kind_slice, data))
+}
+
+/// Inserts a `tEXt` chunk directly after the PNG IHDR chunk.
+pub fn insert_text_chunk(png_bytes: [u8], keyword: str, text: str) -> Vec<u8> {
+    if png_bytes.len() < 33u64 {
+        let same: Vec<u8> = Vec.with_capacity(png_bytes.len())
+        same.push_bytes(png_bytes)
+        return same
+    }
+    let data = std.bytes.Bytes.with_capacity(keyword.len() + 1u64 + text.len())
+    data.push_str(keyword)
+    data.push_byte(0u8)
+    data.push_str(text)
+    let out = std.bytes.Bytes.with_capacity(png_bytes.len() + 12u64 + data.len())
+    out.push_bytes(png_bytes[0u64..33u64])
+    append_chunk(mut out, [116u8, 69u8, 88u8, 116u8], data.view_of())
+    out.push_bytes(png_bytes[33u64..png_bytes.len()])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes raw tightly packed RGBA8 pixels as a PNG document.
+pub fn encode_png_rgba(width: u64, height: u64, pixels: [u8], alt_text: Option<str>) -> Vec<u8> {
+    let row_bytes = width * 4u64
+    let raw = std.bytes.Bytes.with_capacity((row_bytes + 1u64) * height)
+    for y in 0..height {
+        raw.push_byte(0u8)
+        let start = y * row_bytes
+        raw.push_bytes(pixels[start..start + row_bytes])
+    }
+    // Level 1 compresses flat 2-colour QR images sharply while running much faster than default.
+    let compressed = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1u8)
+
+    let out = std.bytes.Bytes.with_capacity(compressed.len() + 128u64 + alt_text_len(alt_text))
+    let sig: [u8] = PNG_SIGNATURE
+    out.push_bytes(sig)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    push_u32_be(mut ihdr, width.to_u32())
+    push_u32_be(mut ihdr, height.to_u32())
+    ihdr.push_byte(8u8)  // bit depth
+    ihdr.push_byte(6u8)  // RGBA
+    ihdr.push_byte(0u8)  // compression
+    ihdr.push_byte(0u8)  // filter
+    ihdr.push_byte(0u8)  // interlace
+    append_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr.view_of())
+
+    match alt_text {
+        .Some(text) if !text.trim().is_empty() => {
+            let data = std.bytes.Bytes.with_capacity(12u64 + text.len())
+            data.push_bytes(b"Description\0")
+            data.push_str(text)
+            append_chunk(mut out, [116u8, 69u8, 88u8, 116u8], data.view_of())
+        }
+        _ => ()
+    }
+
+    append_chunk(mut out, [73u8, 68u8, 65u8, 84u8], compressed.view_of())
+    append_chunk(mut out, [73u8, 69u8, 78u8, 68u8], b"")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn alt_text_len(alt: Option<str>) -> u64 {
+    match alt {
+        .Some(t) if !t.trim().is_empty() => 24u64 + t.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn fill_rgba_run(mut pixels: [u8], byte_start: u64, pixel_count: u64, color: [u8; 4]) {
+    let r = color[0]
+    let g = color[1]
+    let b = color[2]
+    let a = color[3]
+    let total_bytes = pixel_count * 4u64
+    let end = byte_start + total_bytes
+    let at = byte_start
+    if total_bytes >= 32u64 {
+        let vec = std.simd.u8x32.from_array([
+            r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
+            r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a,
+        ])
+        while at + 32u64 <= end {
+            std.simd.u8x32.store_slice(vec, mut pixels, at)
+            at += 32u64
+        }
+    }
+    while at < end {
+        pixels[at] = r
+        pixels[at + 1u64] = g
+        pixels[at + 2u64] = b
+        pixels[at + 3u64] = a
+        at += 4u64
+    }
+}
+
+/// Rasterises `matrix` into an RGBA image at `resolution` square pixels.
+pub fn rasterize_matrix(matrix: qr.core.QrMatrix, resolution: u64, dark: [u8; 4], light: [u8; 4], margin_modules: u64) -> qr.core.RgbaImage {
+    let total_pixels = resolution * resolution
+    let row_bytes = resolution * 4u64
+    let uniform_bg = light[0] == light[1] && light[1] == light[2] && light[2] == light[3]
+    let pixels = std.Vec.filled<u8>(total_pixels * 4u64, if uniform_bg { light[0] } else { 0u8 })
+    if !uniform_bg {
+        let px_view = pixels.view_of_mut()
+        fill_rgba_run(mut px_view, 0u64, total_pixels, light)
+    }
+
+    let total_modules = matrix.size + margin_modules * 2u64
+    if matrix.size == 0u64 || resolution == 0u64 || total_modules == 0u64 {
+        return RgbaImage { width: resolution, height: resolution, pixels }
+    }
+
+    let scale = resolution.to_f64() / total_modules.to_f64()
+    let edges: Vec<u64> = Vec.with_capacity(matrix.size + 1u64)
+    for i in 0..=matrix.size {
+        let e = std.f64.round((i + margin_modules).to_f64() * scale).to_u64()
+        edges.push(if e > resolution { resolution } else { e })
+    }
+
+    let mods: [bool] = matrix.modules
+    let size = matrix.size
+    let edges_s: [u64] = edges
+    for my in 0..size {
+        let py_start = edges_s[my]
+        let py_end = edges_s[my + 1u64]
+        if py_start >= py_end { continue }
+        let mrow = my * size
+        let first_row_base = py_start * row_bytes
+        let mx: u64 = 0u64
+        while mx < size {
+            if !mods[mrow + mx] {
+                mx += 1u64
+                continue
+            }
+            let run_start = mx
+            while mx < size && mods[mrow + mx] { mx += 1u64 }
+            let px_start = edges_s[run_start]
+            let px_end = edges_s[mx]
+            if px_start < px_end {
+                let p_view = pixels.view_of_mut()
+                fill_rgba_run(mut p_view, first_row_base + px_start * 4u64, px_end - px_start, dark)
+            }
+        }
+        // Replicate the rendered scanline across the full module height with memcpy.
+        for py in (py_start + 1u64)..py_end {
+            std.buf.copy_within(mut pixels.items, py * row_bytes, first_row_base, row_bytes)
+        }
+    }
+    RgbaImage { width: resolution, height: resolution, pixels }
+}
+
+/// Resizes `source` with nearest-neighbour filtering and encodes it as PNG.
+pub fn export_png(source: qr.core.RgbaImage, resolution: u64, alt_text: Option<str>) -> Vec<u8> {
+    if source.width == 0u64 || source.height == 0u64 {
+        return encode_png_rgba(resolution, resolution, [], alt_text)
+    }
+    let aspect = source.height.to_f64() / source.width.to_f64()
+    let export_height = std.f64.round(resolution.to_f64() * aspect).to_u64()
+    let dst_row_bytes = resolution * 4u64
+    if source.width == resolution && source.height == export_height && source.pixels.len() == resolution * export_height * 4u64 {
+        return encode_png_rgba(resolution, export_height, source.pixels.view_of(), alt_text)
+    }
+    let sx_offsets: Vec<u64> = Vec.with_capacity(resolution)
+    for x in 0..resolution {
+        let sx = if resolution > 0u64 { x * source.width / resolution } else { 0u64 }
+        sx_offsets.push(sx * 4u64)
+    }
+    let out = std.Vec.filled<u8>(dst_row_bytes * export_height, 0u8)
+    let src_s: [u8] = source.pixels
+    let sx_s: [u64] = sx_offsets
+    let prev_sy: u64 = std.u64.MAX
+    for y in 0..export_height {
+        let sy = if export_height > 0u64 { y * source.height / export_height } else { 0u64 }
+        if sy >= source.height { continue }
+        let dst_row = y * dst_row_bytes
+        if sy == prev_sy && y > 0u64 {
+            std.buf.copy_within(mut out.items, dst_row, dst_row - dst_row_bytes, dst_row_bytes)
+            continue
+        }
+        prev_sy = sy
+        let src_row = sy * source.width * 4u64
+        for x in 0..resolution {
+            let src_at = src_row + sx_s[x]
+            let dst_at = dst_row + x * 4u64
+            out[dst_at] = src_s[src_at]
+            out[dst_at + 1u64] = src_s[src_at + 1u64]
+            out[dst_at + 2u64] = src_s[src_at + 2u64]
+            out[dst_at + 3u64] = src_s[src_at + 3u64]
+        }
+    }
+    encode_png_rgba(resolution, export_height, out.view_of(), alt_text)
+}
+
+/// Rasterises a matrix and exports a square PNG at `resolution`.
+pub fn export_matrix_png(matrix: qr.core.QrMatrix, resolution: u64, dark: [u8; 4], light: [u8; 4], margin_modules: u64, alt_text: Option<str>) -> Vec<u8> {
+    let img = rasterize_matrix(matrix, resolution, dark, light, margin_modules)
+    encode_png_rgba(img.width, img.height, img.pixels.view_of(), alt_text)
+}

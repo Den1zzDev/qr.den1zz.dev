@@ -1,0 +1,3 @@
+Workspace {
+    members: ["packages/qr-core", "packages/qr-frontend", "packages/qr-server"]
+}

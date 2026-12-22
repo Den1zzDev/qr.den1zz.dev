@@ -1,0 +1,156 @@
+namespace qr.core
+
+test "tracking parameters are removed" {
+    let dirty = "https://example.com/page?utm_source=twitter&utm_medium=cpc&fbclid=12345&keep=me"
+    let cleaned = qr.core.strip_tracking_query(dirty)
+    assert cleaned.removed_count == 3u64
+    assert cleaned.url.contains("keep=me")
+    assert !cleaned.url.contains("utm_source")
+    assert !cleaned.url.contains("fbclid")
+}
+
+test "cleaning an empty url yields empty content" {
+    assert qr.core.clean_url("") == ""
+    let payload = qr.core.Payload.Url { url: "", strip_tracking: false }
+    assert payload.sanitize().content == ""
+}
+
+test "empty payloads produce no content" {
+    let p1 = qr.core.Payload.Text { text: "" }
+    let p2 = qr.core.Payload.Wifi { ssid: "", password: "", auth_type: .Wpa, hidden: false }
+    let p3 = qr.core.Payload.Phone { number: "" }
+    let p4 = qr.core.Payload.Geo { latitude: 0.0, longitude: 0.0, query: "" }
+    let p5 = qr.core.Payload.Crypto { currency: .Bitcoin, address: "", amount: "", message: "", label: "" }
+    let p6 = qr.core.Payload.VCard {}
+    let p7 = qr.core.Payload.Email { to: "", subject: "", body: "" }
+    for p in [p1, p2, p3, p4, p5, p6, p7] {
+        let s = p.sanitize()
+        assert s.content == "" && s.cleaned_bytes == 0u64
+    }
+}
+
+test "all query parameters can be removed keeping fragment" {
+    let dirty = "https://amazon.com/dp/B08X?ref_=123&utm_source=twitter#specs"
+    assert qr.core.strip_all_query(dirty) == "https://amazon.com/dp/B08X#specs"
+}
+
+test "query metadata is reported" {
+    let dirty = "https://amazon.com/dp/B08X?ref_=123&utm_source=twitter&id=456"
+    let info = qr.core.inspect_url_query(dirty) ?? { assert false; return }
+    assert info.total_param_count == 3u64
+    assert info.tracking_param_count == 2u64
+    assert info.stripped_all_url == "https://amazon.com/dp/B08X"
+    assert info.stripped_tracking_url == "https://amazon.com/dp/B08X?id=456"
+}
+
+test "wifi payloads escape reserved characters" {
+    let wifi = qr.core.Payload.Wifi {
+        ssid: "My;Home\\Net:5G"
+        password: "p@ss;word\\123"
+        auth_type: .Wpa
+        hidden: true
+    }
+    assert wifi.sanitize().content == "WIFI:S:My\\;Home\\\\Net\\:5G;T:WPA;P:p@ss\\;word\\\\123;H:true;;"
+    let open_wifi = qr.core.Payload.Wifi {
+        ssid: "Guest Wi-Fi"
+        password: ""
+        auth_type: .Nopass
+        hidden: false
+    }
+    assert open_wifi.sanitize().content == "WIFI:S:Guest Wi-Fi;T:nopass;;"
+}
+
+test "escape helpers work" {
+    assert qr.core.escape_wifi_value("a;b") == "a\\;b"
+    assert qr.core.escape_vcard_value("a;b,c\nd") == "a\\;b\\,c\\nd"
+}
+
+test "vcard payloads are well formed" {
+    let vcard = qr.core.Payload.VCard {
+        first_name: "John"
+        last_name: "Doe;Jr."
+        phone: "+123456789"
+        email: "john@example.com"
+        organization: "Acme, Inc."
+        title: "Staff Engineer"
+        url: "example.com"
+        note: "VIP client"
+    }
+    let content = vcard.sanitize().content
+    assert content.contains("BEGIN:VCARD")
+    assert content.contains("VERSION:3.0")
+    assert content.contains("FN:John Doe\\;Jr.")
+    assert content.contains("N:Doe\\;Jr.;John;;;")
+    assert content.contains("TEL;TYPE=CELL:+123456789")
+    assert content.contains("EMAIL:john@example.com")
+    assert content.contains("ORG:Acme\\, Inc.")
+    assert content.contains("TITLE:Staff Engineer")
+    assert content.contains("URL:https://example.com")
+    assert content.contains("NOTE:VIP client")
+    assert content.ends_with("END:VCARD")
+}
+
+test "email payloads percent encode subject and body" {
+    let email = qr.core.Payload.Email {
+        to: "hello@den1zz.dev"
+        subject: "QR Studio Feedback"
+        body: "Great tool!"
+    }
+    assert email.sanitize().content == "mailto:hello@den1zz.dev?subject=QR%20Studio%20Feedback&body=Great%20tool%21"
+}
+
+test "phone payloads keep digits and extensions" {
+    assert qr.core.Payload.Phone { number: "+1 (555) 019-2834" }.sanitize().content == "tel:+15550192834"
+    assert qr.core.Payload.Phone { number: "+1 (555) 019-2834;ext=101" }.sanitize().content == "tel:+15550192834;ext=101"
+    assert qr.core.Payload.Phone { number: "  (800) 555-0199  " }.sanitize().content == "tel:8005550199"
+    assert qr.core.Payload.Phone { number: "  ()--..  " }.sanitize().content == ""
+}
+
+test "geo payloads are clamped and formatted" {
+    let geo = qr.core.Payload.Geo {
+        latitude: 37.7749
+        longitude: -122.4194
+        query: "Golden Gate Bridge & Park"
+    }
+    assert geo.sanitize().content == "geo:37.7749,-122.4194?q=Golden%20Gate%20Bridge%20%26%20Park"
+    let clean = qr.core.Payload.Geo { latitude: 40.7128, longitude: -74.006, query: "" }
+    assert clean.sanitize().content == "geo:40.7128,-74.006"
+    let overflow = qr.core.Payload.Geo { latitude: 99.9, longitude: -200.0, query: "" }
+    assert overflow.sanitize().content == "geo:90,-180"
+}
+
+test "crypto payloads use currency specific parameter names" {
+    let bitcoin = qr.core.Payload.Crypto {
+        currency: .Bitcoin
+        address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
+        amount: "0.05"
+        message: "Donation & Tip"
+        label: "Alice & Bob"
+    }
+    assert bitcoin.sanitize().content == "bitcoin:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq?amount=0.05&label=Alice%20%26%20Bob&message=Donation%20%26%20Tip"
+    let monero = qr.core.Payload.Crypto {
+        currency: .Monero
+        address: "44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXMV33"
+        amount: "1.5"
+        message: "Private Donation"
+        label: ""
+    }
+    assert monero.sanitize().content == "monero:44AFFq5kSiGBoZ4NMDwYtN18obc8AemS33DBLWs3H7otXMV33?tx_amount=1.5&tx_description=Private%20Donation"
+}
+
+test "crypto amounts normalize without float artifacts" {
+    assert qr.core.normalize_crypto_amount("0.05") == .Some("0.05")
+    assert qr.core.normalize_crypto_amount("0012.3400") == .Some("12.34")
+    assert qr.core.normalize_crypto_amount("10.00") == .Some("10")
+    assert qr.core.normalize_crypto_amount(".5") == .Some("0.5")
+    assert qr.core.normalize_crypto_amount("5.") == .Some("5")
+    assert qr.core.normalize_crypto_amount("0") == .Some("0")
+    assert qr.core.normalize_crypto_amount("0.00") == .Some("0")
+    assert qr.core.normalize_crypto_amount("0.00000001") == .Some("0.00000001")
+    assert qr.core.normalize_crypto_amount("-1.5") is .None
+    assert qr.core.normalize_crypto_amount("+5.0") is .None
+    assert qr.core.normalize_crypto_amount("1e-7") is .None
+    assert qr.core.normalize_crypto_amount("1.2.3") is .None
+    assert qr.core.normalize_crypto_amount("abc") is .None
+    assert qr.core.normalize_crypto_amount("") is .None
+}

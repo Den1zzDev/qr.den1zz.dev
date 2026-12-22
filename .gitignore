@@ -2,6 +2,7 @@ target/
 dist/
 crates/qr-frontend/dist/
 crates/qr-server/pkg/
+.blood/
 **/*.rs.bk
 .DS_Store
 *.swp

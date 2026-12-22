@@ -1,0 +1,8 @@
+Package {
+    name: "qr-frontend"
+    version: "0.1.0"
+    src: "."
+    deps: [Dep { name: "qr-core", source: .Path { path: "../qr-core" } }]
+    caps: []
+    ffi: Ffi { symbols: ["qr_*"] }
+}

@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>qr.den1zz.dev · Local QR code studio</title>
+  <meta name="description" content="Design a QR code, tune the modules and colours, and export a PNG or SVG at print resolution. Everything runs in your browser.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#000000">
+  <link rel="canonical" href="https://qr.den1zz.dev/">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="qr.den1zz.dev">
+  <meta property="og:title" content="qr.den1zz.dev · Local QR code studio">
+  <meta property="og:description" content="Design a QR code, tune the modules and colours, and export a PNG or SVG at print resolution. Everything runs in your browser.">
+  <meta property="og:url" content="https://qr.den1zz.dev/">
+  <meta property="og:image" content="https://qr.den1zz.dev/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="qr.den1zz.dev studio wordmark beside a generated QR code">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="qr.den1zz.dev · Local QR code studio">
+  <meta name="twitter:description" content="Design a QR code, tune the modules and colours, and export a PNG or SVG at print resolution. Everything runs in your browser.">
+  <meta name="twitter:image" content="https://qr.den1zz.dev/og.png">
+
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png">
+  <link rel="preload" href="./fonts/maple-mono.woff2" as="font" type="font/woff2" crossorigin="anonymous">
+  <link rel="preload" href="./app.wasm" as="fetch" type="application/wasm" crossorigin="anonymous">
+  <link rel="stylesheet" href="./style.css">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "QR Code Studio",
+      "url": "https://qr.den1zz.dev/",
+      "description": "Design a QR code, tune the modules and colours, and export a PNG or SVG at print resolution. Everything runs in the browser.",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "Any",
+      "browserRequirements": "Requires WebAssembly and JavaScript",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+      "isAccessibleForFree": true,
+      "license": "https://github.com/Den1zzDev/qr.den1zz.dev/blob/main/LICENSE"
+    }
+  </script>
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+    }
+  </script>
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <noscript>
+    <p class="noscript">This studio needs JavaScript for live generation. The page is still readable, and no data is uploaded when scripting is off.</p>
+  </noscript>
+
+  <p id="live-region" class="sr-only" role="status" aria-live="polite"></p>
+  <a class="skip-link" href="#studio">Skip to the studio</a>
+
+  <header class="site-header">
+    <h1 class="wordmark">
+      <a class="wordmark__link" href="./">
+        <span class="wordmark__accent">qr.</span><span>den1zz.dev</span>
+      </a>
+    </h1>
+    <p class="site-tagline">Local, client-side QR studio built in pure Blood &amp; WebAssembly.</p>
+  </header>
+
+  <main id="studio" class="studio-shell">
+    <div class="workbench">
+      <!-- Payload editor -->
+      <section class="panel" aria-labelledby="payload-title">
+        <div class="panel__head">
+          <div>
+            <h2 id="payload-title" class="panel__title">Target URL</h2>
+          </div>
+          <div class="glide-select" id="payload-select" data-swap="">
+            <button type="button" id="payload-trigger" class="glide-select__trigger" role="combobox" aria-haspopup="listbox" aria-controls="payload-type-list" aria-expanded="false">
+              <span class="sr-only">Content type: </span>
+              <span class="glide-select__trigger-icon" id="payload-trigger-icon" aria-hidden="true"></span>
+              <span class="glide-select__label" id="payload-trigger-label">Link</span>
+              <span class="glide-select__chevron" aria-hidden="true">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+              </span>
+            </button>
+            <div id="payload-menu" class="glide-select__menu" data-state="closed" data-side="bottom" data-align="right">
+              <div id="payload-type-list" class="glide-select__list" role="listbox" aria-label="Content type">
+                <span id="payload-pill" class="glide-select__pill" aria-hidden="true"></span>
+                <div class="glide-select__option" id="payload-type-0" role="option" data-tab="url" aria-selected="true">
+                  <span class="glide-select__option-icon" data-icon="url" aria-hidden="true"></span>
+                  <span class="glide-select__name">Link</span>
+                  <span class="glide-select__check" aria-hidden="true"></span>
+                </div>
+                <div class="glide-select__option" id="payload-type-1" role="option" data-tab="text" aria-selected="false">
+                  <span class="glide-select__option-icon" data-icon="text" aria-hidden="true"></span>
+                  <span class="glide-select__name">Text</span>
+                  <span class="glide-select__check" aria-hidden="true"></span>
+                </div>
+                <div class="glide-select__option" id="payload-type-2" role="option" data-tab="wifi" aria-selected="false">
+                  <span class="glide-select__option-icon" data-icon="wifi" aria-hidden="true"></span>
+                  <span class="glide-select__name">Wi-Fi</span>
+                  <span class="glide-select__check" aria-hidden="true"></span>
+                </div>
+                <div class="glide-select__option" id="payload-type-3" role="option" data-tab="vcard" aria-selected="false">
+                  <span class="glide-select__option-icon" data-icon="vcard" aria-hidden="true"></span>
+                  <span class="glide-select__name">vCard</span>
+                  <span class="glide-select__check" aria-hidden="true"></span>
+                </div>
+                <div class="glide-select__option" id="payload-type-4" role="option" data-tab="email" aria-selected="false">
+                  <span class="glide-select__option-icon" data-icon="email" aria-hidden="true"></span>
+                  <span class="glide-select__name">Email</span>
+                  <span class="glide-select__check" aria-hidden="true"></span>
+                </div>
+                <div class="glide-select__option" id="payload-type-5" role="option" data-tab="phone" aria-selected="false">
+                  <span class="glide-select__option-icon" data-icon="phone" aria-hidden="true"></span>
+                  <span class="glide-select__name">Phone</span>
+                  <span class="glide-select__check" aria-hidden="true"></span>
+                </div>
+                <div class="glide-select__option" id="payload-type-6" role="option" data-tab="geo" aria-selected="false">
+                  <span class="glide-select__option-icon" data-icon="geo" aria-hidden="true"></span>
+                  <span class="glide-select__name">Location</span>
+                  <span class="glide-select__check" aria-hidden="true"></span>
+                </div>
+                <div class="glide-select__option" id="payload-type-7" role="option" data-tab="crypto" aria-selected="false">
+                  <span class="glide-select__option-icon" data-icon="crypto" aria-hidden="true"></span>
+                  <span class="glide-select__name">Crypto</span>
+                  <span class="glide-select__check" aria-hidden="true"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel__body">
+          <!-- URL -->
+          <div class="tab-panel form-stack" data-panel="url">
+            <div>
+              <label class="field-label" for="url">Destination</label>
+              <div class="field-wrap">
+                <input id="url" type="url" class="field" value="https://example.com" placeholder="https://example.com" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" aria-describedby="url-hint">
+                <button type="button" id="url-clear" class="field-clear" aria-label="Clear the destination" title="Clear">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
+              <p id="url-hint" class="field-hint">HTTPS is added when the scheme is missing.</p>
+            </div>
+            <div id="url-note" class="url-note" hidden>
+              <div class="url-note__head">
+                <span><span id="url-total" class="url-note__count">0</span> <span id="url-total-label">query parameters</span> in this link</span>
+                <span id="url-tracking-label">0 tracking parameters</span>
+              </div>
+              <div class="url-note__actions">
+                <button type="button" id="url-remove-tracking" class="btn btn--sm btn--secondary" hidden>Remove tracking parameters</button>
+                <button type="button" id="url-remove-all" class="btn btn--sm btn--ghost">Remove all parameters</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Text -->
+          <div class="tab-panel form-stack" data-panel="text" hidden>
+            <div>
+              <label class="field-label" for="text">Content</label>
+              <textarea id="text" class="field" rows="4" placeholder="Any text, emoji, or structured data"></textarea>
+              <p class="field-hint">Line breaks and Unicode are preserved.</p>
+            </div>
+          </div>
+
+          <!-- Wi-Fi -->
+          <div class="tab-panel form-stack" data-panel="wifi" hidden>
+            <div>
+              <label class="field-label" for="wifi-ssid">Network name (SSID)</label>
+              <input id="wifi-ssid" type="text" class="field" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </div>
+            <fieldset class="option-group">
+              <legend class="field-label">Security</legend>
+              <div class="segmented flex-wrap">
+                <label class="seg"><input type="radio" name="wifi-auth" value="wpa" checked><span>WPA</span></label>
+                <label class="seg"><input type="radio" name="wifi-auth" value="wep"><span>WEP</span></label>
+                <label class="seg"><input type="radio" name="wifi-auth" value="nopass"><span>Open</span></label>
+              </div>
+              <p class="field-hint">WPA covers WPA, WPA2, and WPA3 networks.</p>
+            </fieldset>
+            <div id="wifi-password-row">
+              <div class="row-between">
+                <label class="field-label" for="wifi-password">Password</label>
+                <button type="button" id="wifi-toggle-password" class="link-button" aria-pressed="false">Show</button>
+              </div>
+              <input id="wifi-password" type="password" class="field" autocomplete="off" spellcheck="false">
+            </div>
+            <label class="check"><input id="wifi-hidden" type="checkbox"><span>Hidden network</span></label>
+          </div>
+
+          <!-- vCard -->
+          <div class="tab-panel form-stack" data-panel="vcard" hidden>
+            <div class="field-grid-2">
+              <div><label class="field-label" for="vcard-first">First name</label><input id="vcard-first" type="text" class="field" autocomplete="given-name"></div>
+              <div><label class="field-label" for="vcard-last">Last name</label><input id="vcard-last" type="text" class="field" autocomplete="family-name"></div>
+              <div><label class="field-label" for="vcard-phone">Phone</label><input id="vcard-phone" type="tel" class="field" inputmode="tel" autocomplete="tel"></div>
+              <div><label class="field-label" for="vcard-email">Email</label><input id="vcard-email" type="email" class="field" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false"></div>
+              <div><label class="field-label" for="vcard-org">Company</label><input id="vcard-org" type="text" class="field" autocomplete="organization"></div>
+              <div><label class="field-label" for="vcard-title">Job title</label><input id="vcard-title" type="text" class="field" autocomplete="organization-title"></div>
+            </div>
+            <div><label class="field-label" for="vcard-url">Website</label><input id="vcard-url" type="url" class="field" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false"></div>
+            <div><label class="field-label" for="vcard-note">Note</label><input id="vcard-note" type="text" class="field"></div>
+            <p class="field-hint">Only the fields you fill are encoded.</p>
+          </div>
+
+          <!-- Email -->
+          <div class="tab-panel form-stack" data-panel="email" hidden>
+            <div><label class="field-label" for="email-to">Recipient</label><input id="email-to" type="email" class="field" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false"></div>
+            <div><label class="field-label" for="email-subject">Subject</label><input id="email-subject" type="text" class="field"></div>
+            <div><label class="field-label" for="email-body">Message</label><textarea id="email-body" class="field" rows="4"></textarea></div>
+          </div>
+
+          <!-- Phone -->
+          <div class="tab-panel form-stack" data-panel="phone" hidden>
+            <div>
+              <label class="field-label" for="phone-number">Number</label>
+              <input id="phone-number" type="tel" class="field" inputmode="tel" autocomplete="tel" placeholder="+1 555 0100">
+              <p class="field-hint">Extensions can be appended as ;ext=123.</p>
+            </div>
+          </div>
+
+          <!-- Location -->
+          <div class="tab-panel form-stack" data-panel="geo" hidden>
+            <div class="field-grid-2">
+              <div>
+                <label class="field-label" for="geo-lat">Latitude</label>
+                <input id="geo-lat" type="number" step="any" min="-90" max="90" class="field" inputmode="decimal" placeholder="41.0082" aria-describedby="geo-error">
+              </div>
+              <div>
+                <label class="field-label" for="geo-lon">Longitude</label>
+                <input id="geo-lon" type="number" step="any" min="-180" max="180" class="field" inputmode="decimal" placeholder="28.9784" aria-describedby="geo-error">
+              </div>
+            </div>
+            <p id="geo-error" class="field-hint field-hint--error" role="alert" hidden></p>
+            <div>
+              <label class="field-label" for="geo-query">Place label (optional)</label>
+              <input id="geo-query" type="text" class="field" placeholder="Istanbul">
+            </div>
+          </div>
+
+          <!-- Crypto -->
+          <div class="tab-panel form-stack" data-panel="crypto" hidden>
+            <fieldset class="option-group">
+              <legend class="field-label">Currency</legend>
+              <div class="segmented flex-wrap">
+                <label class="seg"><input type="radio" name="crypto-currency" value="bitcoin" checked><span>BTC</span></label>
+                <label class="seg"><input type="radio" name="crypto-currency" value="ethereum"><span>ETH</span></label>
+                <label class="seg"><input type="radio" name="crypto-currency" value="solana"><span>SOL</span></label>
+                <label class="seg"><input type="radio" name="crypto-currency" value="monero"><span>XMR</span></label>
+                <label class="seg"><input type="radio" name="crypto-currency" value="litecoin"><span>LTC</span></label>
+              </div>
+            </fieldset>
+            <div>
+              <label class="field-label" for="crypto-address">Wallet address</label>
+              <input id="crypto-address" type="text" class="field" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </div>
+            <div class="field-grid-2">
+              <div>
+                <label class="field-label" for="crypto-amount">Amount (optional)</label>
+                <input id="crypto-amount" type="text" class="field" inputmode="decimal" placeholder="0.015" aria-describedby="crypto-amount-error">
+                <p id="crypto-amount-error" class="field-hint field-hint--error" role="alert" hidden>Use a positive decimal such as 0.015.</p>
+              </div>
+              <div>
+                <label class="field-label" for="crypto-note">Note (optional)</label>
+                <input id="crypto-note" type="text" class="field">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="payload-meta-wrap">
+          <div class="payload-meta">
+            <span id="payload-summary" class="payload-meta__content">https://example.com</span>
+            <span id="payload-bytes" class="payload-meta__bytes">19 B</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Preview -->
+      <section class="panel preview" id="preview-panel" aria-label="Preview">
+        <p id="preview-live" class="sr-only" role="status" aria-live="polite">Waiting for content.</p>
+        <h2 class="sr-only">Preview</h2>
+
+        <div id="preview-empty" class="qr-stage">
+          <div class="qr-stage__empty">
+            <span class="qr-stage__empty-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM19 19h2v2h-2z"/></svg>
+            </span>
+            <p class="qr-stage__empty-title">Nothing to encode yet</p>
+            <p class="qr-stage__empty-copy">Fill in the payload fields and the code appears here as you type.</p>
+            <button type="button" id="use-sample" class="btn btn--secondary btn--sm">Use the sample link</button>
+          </div>
+        </div>
+
+        <div id="preview-error" class="qr-stage" hidden>
+          <div class="preview__error">
+            <p class="preview__error-title">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 2.5 20h19L12 4Z"/><path d="M12 10v4.5"/><path d="M12 17.6v.1"/></svg>
+              Could not encode this payload
+            </p>
+            <p id="preview-error-message" class="preview__error-copy"></p>
+            <p id="preview-error-detail" class="preview__error-copy"></p>
+          </div>
+        </div>
+
+        <figure id="preview-ready" class="preview__figure" hidden>
+          <div class="status-pill">
+            <span id="status-led" class="status-pill__led" aria-hidden="true"></span>
+            <span id="status-state" class="status-pill__state">Contrast passes</span>
+            <span class="status-pill__readouts">
+              <span class="status-pill__sep" aria-hidden="true">·</span>
+              <span id="status-modules" class="status-pill__ratio" role="img">M:21.0:1</span>
+              <span class="status-pill__sep" aria-hidden="true">·</span>
+              <span id="status-eye" class="status-pill__ratio" role="img">E:21.0:1</span>
+              <span class="status-pill__sep" aria-hidden="true">·</span>
+              <span id="status-dot" class="status-pill__ratio" role="img">D:3.9:1</span>
+            </span>
+            <span class="status-pill__sep" aria-hidden="true">·</span>
+            <span id="status-meta" class="status-pill__meta">v2 · 25×25 · ECC M</span>
+          </div>
+
+          <div id="qr-stage" class="qr-stage" role="img" aria-label="QR code" title="The white margin is the quiet zone that keeps the code scannable.">
+            <span id="qr-scan" class="qr-stage__scan" aria-hidden="true"></span>
+            <div id="qr-canvas" class="qr-stage__canvas"></div>
+          </div>
+          <p class="sr-only">The light margin around the code is its quiet zone.</p>
+
+          <div class="preview__actions">
+            <p id="preview-caveat" class="preview__caveat">Contrast checked. Test-scan before printing.</p>
+
+            <div class="form-stack-sm">
+              <div class="preview-size-row">
+                <span id="export-size-label" class="field-label export-size-label">Export size</span>
+                <div class="segmented shrink-0" role="radiogroup" aria-labelledby="export-size-label">
+                  <label class="seg"><input type="radio" name="export-resolution" value="512"><span>512</span></label>
+                  <label class="seg"><input type="radio" name="export-resolution" value="1024" checked><span>1024</span></label>
+                  <label class="seg"><input type="radio" name="export-resolution" value="2048"><span>2048</span></label>
+                </div>
+              </div>
+              <p id="print-size" class="preview__print-size">1024 px ≈ 8.7 cm at 300 dpi</p>
+
+              <div class="export-grid">
+                <button type="button" id="download-png" class="btn btn--primary">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg>
+                  Download PNG
+                </button>
+                <button type="button" id="download-svg" class="btn btn--secondary">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg>
+                  Download SVG
+                </button>
+                <button type="button" id="copy-png" class="btn btn--ghost">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 5.5A2.5 2.5 0 0 0 12.5 3H6a2 2 0 0 0-2 2v6.5A2.5 2.5 0 0 0 6.5 14"/></svg>
+                  Copy PNG
+                </button>
+                <button type="button" id="copy-svg" class="btn btn--ghost">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 5.5A2.5 2.5 0 0 0 12.5 3H6a2 2 0 0 0-2 2v6.5A2.5 2.5 0 0 0 6.5 14"/></svg>
+                  Copy SVG
+                </button>
+              </div>
+            </div>
+
+            <p id="notice" class="notice" aria-hidden="true"></p>
+          </div>
+        </figure>
+      </section>
+
+      <!-- Shapes -->
+      <section class="panel" aria-labelledby="shapes-title">
+        <div class="panel__head">
+          <h2 id="shapes-title" class="panel__title">Shapes &amp; Style</h2>
+          <button type="button" id="reset-shapes" class="link-button" aria-label="Reset module and eye shapes">Reset</button>
+        </div>
+        <div class="panel__body">
+          <div class="option-grid">
+            <fieldset class="option-group">
+              <legend>Module Shape</legend>
+              <div class="option-list" data-radio-group="module_shape">
+                <label class="option is-selected">
+                  <input type="radio" name="module-shape" value="classy" checked>
+                  <span class="option__icon" data-glyph="module-classy" aria-hidden="true"></span>
+                  <span class="option__label">Classy</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+                <label class="option">
+                  <input type="radio" name="module-shape" value="smooth">
+                  <span class="option__icon" data-glyph="module-smooth" aria-hidden="true"></span>
+                  <span class="option__label">Smooth</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+                <label class="option">
+                  <input type="radio" name="module-shape" value="dots">
+                  <span class="option__icon" data-glyph="module-dots" aria-hidden="true"></span>
+                  <span class="option__label">Dots</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+                <label class="option">
+                  <input type="radio" name="module-shape" value="square">
+                  <span class="option__icon" data-glyph="module-square" aria-hidden="true"></span>
+                  <span class="option__label">Square</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="option-group">
+              <legend>Eye Frame Shape</legend>
+              <div class="option-list" data-radio-group="eye_frame_shape">
+                <label class="option is-selected">
+                  <input type="radio" name="eye-frame-shape" value="rounded" checked>
+                  <span class="option__icon" data-glyph="frame-rounded" aria-hidden="true"></span>
+                  <span class="option__label">Round Frame</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+                <label class="option">
+                  <input type="radio" name="eye-frame-shape" value="circle">
+                  <span class="option__icon" data-glyph="frame-circle" aria-hidden="true"></span>
+                  <span class="option__label">Circle Frame</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+                <label class="option">
+                  <input type="radio" name="eye-frame-shape" value="square">
+                  <span class="option__icon" data-glyph="frame-square" aria-hidden="true"></span>
+                  <span class="option__label">Square Frame</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="option-group">
+              <legend>Eye Dot Shape</legend>
+              <div class="option-list" data-radio-group="eye_dot_shape">
+                <label class="option is-selected">
+                  <input type="radio" name="eye-dot-shape" value="circle" checked>
+                  <span class="option__icon" data-glyph="dot-circle" aria-hidden="true"></span>
+                  <span class="option__label">Circle Dot</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+                <label class="option">
+                  <input type="radio" name="eye-dot-shape" value="rounded">
+                  <span class="option__icon" data-glyph="dot-rounded" aria-hidden="true"></span>
+                  <span class="option__label">Round Dot</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+                <label class="option">
+                  <input type="radio" name="eye-dot-shape" value="square">
+                  <span class="option__icon" data-glyph="dot-square" aria-hidden="true"></span>
+                  <span class="option__label">Square Dot</span>
+                  <span class="option__check" aria-hidden="true"></span>
+                </label>
+              </div>
+            </fieldset>
+          </div>
+
+          <p id="circle-warning" class="field-hint field-hint--warn" role="status" hidden>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 2.5 20h19L12 4Z"/><path d="M12 10v4.5"/><path d="M12 17.6v.1"/></svg>
+            Circular eye frames may fail some scanners. Test-scan before printing.
+          </p>
+        </div>
+      </section>
+
+      <!-- Palette -->
+      <section class="panel" aria-labelledby="palette-title">
+        <div class="panel__head">
+          <h2 id="palette-title" class="panel__title">Colors &amp; Palette</h2>
+          <button type="button" id="reset-palette" class="link-button" aria-label="Reset the palette to the default colours">Reset</button>
+        </div>
+        <div class="panel__body form-stack">
+          <div class="palette-grid">
+            <!-- Modules -->
+            <div class="color-row">
+              <div class="color-row__head">
+                <span class="color-row__name">Modules</span>
+                <span class="color-row__meta">
+                  <span id="badge-modules" class="ratio ratio--pass" role="img"></span>
+                  <button type="button" class="color-row__hex" id="hex-module_color" data-hex="module_color">#000000</button>
+                </span>
+              </div>
+              <label class="color-custom" title="Pick a custom colour (#000000)">
+                <span class="color-custom__chip" id="chip-module_color" style="background-color: #000000" aria-hidden="true"></span>
+                <span class="color-custom__icon" aria-hidden="true">
+                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 4.5 5 5"/><path d="M17 2.5 21.5 7l-9.8 9.8-4.5-4.5L17 2.5Z"/><path d="m7 13 4 4"/><path d="M5 17.5 3.5 21l3.5-1.5"/></svg>
+                </span>
+                <input type="color" class="color-custom__input" id="color-module_color" value="#000000" aria-label="Module colour picker">
+              </label>
+              <div class="color-row__swatches">
+                <button type="button" class="swatch is-selected" style="background-color:#000000" data-swatch="module_color" data-color="#000000" aria-label="Set modules to #000000" aria-pressed="true" title="#000000"></button>
+                <button type="button" class="swatch" style="background-color:#008b99" data-swatch="module_color" data-color="#008b99" aria-label="Set modules to #008b99" aria-pressed="false" title="#008b99"></button>
+                <button type="button" class="swatch" style="background-color:#00f0ff" data-swatch="module_color" data-color="#00f0ff" aria-label="Set modules to #00f0ff" aria-pressed="false" title="#00f0ff"></button>
+                <button type="button" class="swatch" style="background-color:#ffffff" data-swatch="module_color" data-color="#ffffff" aria-label="Set modules to #ffffff" aria-pressed="false" title="#ffffff"></button>
+              </div>
+            </div>
+
+            <!-- Eye frame -->
+            <div class="color-row">
+              <div class="color-row__head">
+                <span class="color-row__name">Eye frame</span>
+                <span class="color-row__meta">
+                  <span id="badge-eye_color" class="ratio ratio--pass" role="img"></span>
+                  <button type="button" class="match-link" data-match="eye_color" data-source="module_color" title="Use the module colour" aria-label="Use the module colour for the eye frame">Match Code</button>
+                  <button type="button" class="color-row__hex" id="hex-eye_color" data-hex="eye_color">#000000</button>
+                </span>
+              </div>
+              <label class="color-custom" title="Pick a custom colour (#000000)">
+                <span class="color-custom__chip" id="chip-eye_color" style="background-color: #000000" aria-hidden="true"></span>
+                <span class="color-custom__icon" aria-hidden="true">
+                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 4.5 5 5"/><path d="M17 2.5 21.5 7l-9.8 9.8-4.5-4.5L17 2.5Z"/><path d="m7 13 4 4"/><path d="M5 17.5 3.5 21l3.5-1.5"/></svg>
+                </span>
+                <input type="color" class="color-custom__input" id="color-eye_color" value="#000000" aria-label="Eye frame colour picker">
+              </label>
+              <div class="color-row__swatches">
+                <button type="button" class="swatch is-selected" style="background-color:#000000" data-swatch="eye_color" data-color="#000000" aria-label="Set eye frame to #000000" aria-pressed="true" title="#000000"></button>
+                <button type="button" class="swatch" style="background-color:#008b99" data-swatch="eye_color" data-color="#008b99" aria-label="Set eye frame to #008b99" aria-pressed="false" title="#008b99"></button>
+                <button type="button" class="swatch" style="background-color:#00f0ff" data-swatch="eye_color" data-color="#00f0ff" aria-label="Set eye frame to #00f0ff" aria-pressed="false" title="#00f0ff"></button>
+                <button type="button" class="swatch" style="background-color:#ffffff" data-swatch="eye_color" data-color="#ffffff" aria-label="Set eye frame to #ffffff" aria-pressed="false" title="#ffffff"></button>
+              </div>
+            </div>
+
+            <!-- Eye dot -->
+            <div class="color-row">
+              <div class="color-row__head">
+                <span class="color-row__name">Eye dot</span>
+                <span class="color-row__meta">
+                  <span id="badge-dot_color" class="ratio ratio--pass" role="img"></span>
+                  <button type="button" class="match-link" data-match="dot_color" data-source="eye_color" title="Use the eye frame colour" aria-label="Use the eye frame colour for the eye dot">Match Frame</button>
+                  <button type="button" class="color-row__hex" id="hex-dot_color" data-hex="dot_color">#008b99</button>
+                </span>
+              </div>
+              <label class="color-custom" title="Pick a custom colour (#008b99)">
+                <span class="color-custom__chip" id="chip-dot_color" style="background-color: #008b99" aria-hidden="true"></span>
+                <span class="color-custom__icon" aria-hidden="true">
+                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 4.5 5 5"/><path d="M17 2.5 21.5 7l-9.8 9.8-4.5-4.5L17 2.5Z"/><path d="m7 13 4 4"/><path d="M5 17.5 3.5 21l3.5-1.5"/></svg>
+                </span>
+                <input type="color" class="color-custom__input" id="color-dot_color" value="#008b99" aria-label="Eye dot colour picker">
+              </label>
+              <div class="color-row__swatches">
+                <button type="button" class="swatch is-selected" style="background-color:#008b99" data-swatch="dot_color" data-color="#008b99" aria-label="Set eye dot to #008b99" aria-pressed="true" title="#008b99"></button>
+                <button type="button" class="swatch" style="background-color:#00f0ff" data-swatch="dot_color" data-color="#00f0ff" aria-label="Set eye dot to #00f0ff" aria-pressed="false" title="#00f0ff"></button>
+                <button type="button" class="swatch" style="background-color:#000000" data-swatch="dot_color" data-color="#000000" aria-label="Set eye dot to #000000" aria-pressed="false" title="#000000"></button>
+                <button type="button" class="swatch" style="background-color:#ffffff" data-swatch="dot_color" data-color="#ffffff" aria-label="Set eye dot to #ffffff" aria-pressed="false" title="#ffffff"></button>
+              </div>
+            </div>
+
+            <!-- Background -->
+            <div class="color-row" id="background-row">
+              <div class="color-row__head">
+                <span class="color-row__name">Background</span>
+                <span class="color-row__meta">
+                  <label class="check check--compact">
+                    <input type="checkbox" id="background-transparent">
+                    <span>Transparent</span>
+                  </label>
+                  <button type="button" class="color-row__hex" id="hex-background_color" data-hex="background_color">#ffffff</button>
+                </span>
+              </div>
+              <label class="color-custom" title="Pick a custom colour (#ffffff)">
+                <span class="color-custom__chip" id="chip-background_color" style="background-color: #ffffff" aria-hidden="true"></span>
+                <span class="color-custom__icon" aria-hidden="true">
+                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 4.5 5 5"/><path d="M17 2.5 21.5 7l-9.8 9.8-4.5-4.5L17 2.5Z"/><path d="m7 13 4 4"/><path d="M5 17.5 3.5 21l3.5-1.5"/></svg>
+                </span>
+                <input type="color" class="color-custom__input" id="color-background_color" value="#ffffff" aria-label="Background colour picker">
+              </label>
+              <div class="color-row__swatches">
+                <button type="button" class="swatch is-selected" style="background-color:#ffffff" data-swatch="background_color" data-color="#ffffff" aria-label="Set background to #ffffff" aria-pressed="true" title="#ffffff"></button>
+                <button type="button" class="swatch" style="background-color:#f2f2f2" data-swatch="background_color" data-color="#f2f2f2" aria-label="Set background to #f2f2f2" aria-pressed="false" title="#f2f2f2"></button>
+                <button type="button" class="swatch" style="background-color:#000000" data-swatch="background_color" data-color="#000000" aria-label="Set background to #000000" aria-pressed="false" title="#000000"></button>
+              </div>
+            </div>
+          </div>
+
+          <p id="palette-warning" class="ratio ratio--fail palette-warning" hidden></p>
+          <p id="palette-hint" class="field-hint">Contrast is measured against the background. Click a hex to copy.</p>
+        </div>
+      </section>
+
+      <!-- Logo -->
+      <section class="panel" aria-labelledby="logo-title">
+        <div class="panel__head">
+          <h2 id="logo-title" class="panel__title">Center Logo (Optional)</h2>
+          <button type="button" id="logo-remove" class="link-button" hidden>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            Remove
+          </button>
+        </div>
+        <div class="panel__body form-stack-sm">
+          <label class="dropzone" id="logo-dropzone">
+            <span class="dropzone__thumb" id="logo-thumb" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17V5"/><path d="m7 10 5-5 5 5"/><path d="M4 20h16"/></svg>
+            </span>
+            <span class="dropzone__body">
+              <span id="logo-title-text" class="dropzone__title">Upload a logo</span>
+              <span class="dropzone__hint">PNG, JPEG, or SVG up to 1 MB. A square, transparent PNG works best.</span>
+            </span>
+            <input type="file" id="logo-input" class="sr-only" accept="image/png,image/jpeg,image/svg+xml" aria-label="Upload a logo file">
+          </label>
+          <p id="logo-hint" class="field-hint" hidden>Error correction is raised to H while a logo is present.</p>
+          <p id="logo-error" class="dropzone__error" role="alert" hidden>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 2.5 20h19L12 4Z"/><path d="M12 10v4.5"/><path d="M12 17.6v.1"/></svg>
+            <span id="logo-error-text"></span>
+          </p>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <p>Open source software released under the MIT License.</p>
+    <p><a href="https://github.com/Den1zzDev/qr.den1zz.dev" target="_blank" rel="noopener noreferrer">GitHub repository</a></p>
+  </footer>
+
+  <div id="mobile-dock" class="mobile-dock is-hidden" role="region" aria-label="Quick export">
+    <div id="dock-qr" class="dock-qr" aria-hidden="true" hidden></div>
+    <div class="dock-info">
+      <p id="dock-title" class="dock-title">Waiting for content</p>
+      <p id="dock-sub" class="dock-sub">Fill in the payload to generate a code.</p>
+    </div>
+    <button type="button" id="dock-png" class="btn btn--ghost dock-btn" disabled>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20h16"/></svg>
+      PNG
+    </button>
+  </div>
+</body>
+</html>

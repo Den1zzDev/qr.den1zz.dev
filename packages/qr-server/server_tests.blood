@@ -1,0 +1,51 @@
+namespace qr.server
+
+test "vector api renders and strips tracking" {
+    let body = "{\"payload\":{\"type\":\"url\",\"url\":\"https://example.com?utm_source=x&id=1\",\"strip_tracking\":true},\"config\":{\"scale\":20.0,\"margin_modules\":2,\"module_shape\":\"classy\",\"eye_frame_shape\":\"rounded\",\"eye_dot_shape\":\"circle\",\"code_color\":\"#000000\",\"eye_color\":\"#000000\",\"eye_dot_color\":\"#008b99\",\"bg_color\":\"#ffffff\",\"logo\":null,\"cta\":null,\"alt_text\":\"QR Code\"},\"ecc\":null}"
+    let json = try { qr.server.generate_vector_api(body)? } catch { qr.server.ApiFailure { message } => { dbg(message); assert false; return } }
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let svg = c.str_or("svg", "")?
+    assert svg.starts_with("<svg")
+    assert c.str_or("content", "")? == "https://example.com?id=1"
+    assert (c.u64_or("raw_bytes", 0u64)?) == 37u64
+    assert (c.u64_or("cleaned_bytes", 0u64)?) == 24u64
+    assert (c.u64_or("stripped_count", 0u64)?) == 1u64
+}
+
+test "png export decodes and verifies" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let png = qr.core.export_matrix_png(m, 512u64, [0u8, 0u8, 0u8, 255u8], [255u8, 255u8, 255u8, 255u8], 2u64, .Some("Test QR"))
+    assert png.len() > 100u64
+    assert png[0u64] == 137u8 && png[1u64] == 80u8
+    let header: [u8; 16] = [0u8; 16]
+    let status = image.abi.c_probe(png.view_of(), 32_000_000u32, mut header)
+    assert status == 0i32
+    let w = std.bytes.load_u32_le(header, 0u64)
+    let h = std.bytes.load_u32_le(header, 4u64)
+    assert w == 512u32 && h == 512u32
+    let pixels: Vec<u8> = []
+    let _ = image.decode_into(png.view_of(), image.Caps.default(), mut pixels)?
+    let report = qr.core.verify_rgba(w.to_u64(), h.to_u64(), pixels.view_of(), "https://den1zz.dev", "#000000", "#FFFFFF")
+    assert report.status == qr.core.ScanStatus.Verified
+    assert report.decoded_content == .Some("https://den1zz.dev")
+}
+
+test "verify api accepts a png" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let png = qr.core.export_matrix_png(m, 512u64, [0u8, 0u8, 0u8, 255u8], [255u8, 255u8, 255u8, 255u8], 2u64, .None)
+    let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+    let body = "{\"image_base64\":\"${b64}\",\"expected_payload\":\"https://den1zz.dev\",\"dark_color\":\"#000000\",\"light_color\":\"#FFFFFF\"}"
+    let json = try { qr.server.verify_api(body)? } catch { qr.server.ApiFailure { message } => { dbg(message); assert false; return } }
+    let bytes = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert c.str_or("status", "")? == "Verified"
+    assert c.str_or("decoded_content", "")? == "https://den1zz.dev"
+}
+
+test "api rejects malformed input" {
+    let failed = try { let _ = qr.server.generate_vector_api("not json")?; false } catch { qr.server.ApiFailure { .. } => true }
+    assert failed
+    let failed2 = try { let _ = qr.server.verify_api("{}")?; false } catch { qr.server.ApiFailure { .. } => true }
+    assert failed2
+}
