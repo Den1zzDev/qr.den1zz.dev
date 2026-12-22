@@ -472,6 +472,7 @@ function applyTabUI(tab) {
   const meta = TAB_META[tab];
   $('payload-title').textContent = meta.title;
   $('payload-trigger-label').textContent = meta.label;
+  $('payload-trigger').setAttribute('aria-label', `Content type: ${meta.label}`);
   $('payload-trigger-icon').innerHTML = ICONS[tab];
   for (const panel of document.querySelectorAll('.tab-panel')) {
     panel.hidden = panel.dataset.panel !== tab;
