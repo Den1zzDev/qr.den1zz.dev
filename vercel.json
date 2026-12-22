@@ -69,9 +69,34 @@
           "value": "public, max-age=31536000, immutable"
         }
       ]
+    },
+    {
+      "source": "/blood/app.wasm",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "application/wasm"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
     }
   ],
   "rewrites": [
+    {
+      "source": "/blood",
+      "destination": "https://qr-den1zz-dev-blood.vercel.app/blood"
+    },
+    {
+      "source": "/blood/",
+      "destination": "https://qr-den1zz-dev-blood.vercel.app/blood"
+    },
+    {
+      "source": "/blood/(.*)",
+      "destination": "https://qr-den1zz-dev-blood.vercel.app/blood/$1"
+    },
     {
       "source": "/(.*)",
       "destination": "/index.html"
