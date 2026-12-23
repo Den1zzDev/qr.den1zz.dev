@@ -1,0 +1,1139 @@
+/// QR Code Model 2 encoder, versions 1 through 40.
+///
+/// Optimized Blood implementation:
+/// - GF(2^8 / 0x11D) log/exp lookup tables + zero-shift ring buffer Reed-Solomon
+/// - Direct nibble-shifted byte packing (no intermediate Vec<bool>)
+/// - Period-6 64-bit bitboard mask application and popcount 2x2 / dark-balance scoring
+/// - Trailing-zeros transition jumping for row and column run/finder penalties
+namespace qr.core
+
+pub const FINDER_SIZE: u64 = 7u64
+
+@derive(Eq, Copy)
+pub enum EccLevel { Auto, L, M, Q, H }
+
+pub fn EccLevel.label(level: qr.core.EccLevel) -> str {
+    match level {
+        .Auto => "Auto",
+        .L => "L",
+        .M => "M",
+        .Q => "Q",
+        .H => "H",
+    }
+}
+
+@derive(Eq, Copy)
+pub enum Overlay { None, Image }
+
+pub struct EncodeError {
+    pub message: str,
+}
+
+pub fn EncodeError.text(e: qr.core.EncodeError) -> str {
+    e.message.clone()
+}
+
+/// A decoded QR matrix in row-major order.
+pub struct QrMatrix {
+    pub version: u64,
+    pub size: u64,
+    pub ec_level: qr.core.EccLevel,
+    pub modules: Vec<bool>,
+    pub mask: u8,
+    alignment_centers: Vec<u64>,
+    is_function: Vec<bool>,
+}
+
+@inline
+pub fn QrMatrix.is_dark(m: qr.core.QrMatrix, x: u64, y: u64) -> bool {
+    if x < m.size && y < m.size {
+        m.modules[y * m.size + x]
+    } else {
+        false
+    }
+}
+
+@inline
+pub fn QrMatrix.is_in_finder(m: qr.core.QrMatrix, x: u64, y: u64) -> bool {
+    let far_edge = m.size.saturating_sub(FINDER_SIZE)
+    (x < FINDER_SIZE && y < FINDER_SIZE)
+        || (x >= far_edge && y < FINDER_SIZE)
+        || (x < FINDER_SIZE && y >= far_edge)
+}
+
+@inline
+pub fn QrMatrix.is_timing_pattern(m: qr.core.QrMatrix, x: u64, y: u64) -> bool {
+    let far_edge = m.size.saturating_sub(FINDER_SIZE)
+    (y == 6u64 && x >= FINDER_SIZE && x < far_edge)
+        || (x == 6u64 && y >= FINDER_SIZE && y < far_edge)
+}
+
+pub fn QrMatrix.is_alignment_pattern(m: qr.core.QrMatrix, x: u64, y: u64) -> bool {
+    let far_edge = m.size.saturating_sub(9u64)
+    for center_x in m.alignment_centers {
+        for center_y in m.alignment_centers {
+            let overlaps_finder = (center_x < 9u64 && center_y < 9u64)
+                || (center_x >= far_edge && center_y < 9u64)
+                || (center_x < 9u64 && center_y >= far_edge)
+            if overlaps_finder { continue }
+            let dx = if x > center_x { x - center_x } else { center_x - x }
+            let dy = if y > center_y { y - center_y } else { center_y - y }
+            if dx <= 2u64 && dy <= 2u64 { return true }
+        }
+    }
+    false
+}
+
+pub fn QrMatrix.is_structural(m: qr.core.QrMatrix, x: u64, y: u64) -> bool {
+    m.is_in_finder(x, y) || m.is_timing_pattern(x, y) || m.is_alignment_pattern(x, y)
+}
+
+const ECC_CODEWORDS_PER_BLOCK: [[u8; 41]; 4] = [
+    [0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28],
+    [0, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    [0, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+]
+
+const NUM_ERROR_CORRECTION_BLOCKS: [[u8; 41]; 4] = [
+    [0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25],
+    [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49],
+    [0, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68],
+    [0, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81],
+]
+
+// Doubled GF(2^8 / 0x11D) antilog table so GF_EXP[log(a) + log(b)] needs no mod 255.
+const GF_EXP: [u8; 512] = [
+    1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 29u8, 58u8, 116u8, 232u8, 205u8, 135u8, 19u8, 38u8,
+    76u8, 152u8, 45u8, 90u8, 180u8, 117u8, 234u8, 201u8, 143u8, 3u8, 6u8, 12u8, 24u8, 48u8, 96u8, 192u8,
+    157u8, 39u8, 78u8, 156u8, 37u8, 74u8, 148u8, 53u8, 106u8, 212u8, 181u8, 119u8, 238u8, 193u8, 159u8, 35u8,
+    70u8, 140u8, 5u8, 10u8, 20u8, 40u8, 80u8, 160u8, 93u8, 186u8, 105u8, 210u8, 185u8, 111u8, 222u8, 161u8,
+    95u8, 190u8, 97u8, 194u8, 153u8, 47u8, 94u8, 188u8, 101u8, 202u8, 137u8, 15u8, 30u8, 60u8, 120u8, 240u8,
+    253u8, 231u8, 211u8, 187u8, 107u8, 214u8, 177u8, 127u8, 254u8, 225u8, 223u8, 163u8, 91u8, 182u8, 113u8, 226u8,
+    217u8, 175u8, 67u8, 134u8, 17u8, 34u8, 68u8, 136u8, 13u8, 26u8, 52u8, 104u8, 208u8, 189u8, 103u8, 206u8,
+    129u8, 31u8, 62u8, 124u8, 248u8, 237u8, 199u8, 147u8, 59u8, 118u8, 236u8, 197u8, 151u8, 51u8, 102u8, 204u8,
+    133u8, 23u8, 46u8, 92u8, 184u8, 109u8, 218u8, 169u8, 79u8, 158u8, 33u8, 66u8, 132u8, 21u8, 42u8, 84u8,
+    168u8, 77u8, 154u8, 41u8, 82u8, 164u8, 85u8, 170u8, 73u8, 146u8, 57u8, 114u8, 228u8, 213u8, 183u8, 115u8,
+    230u8, 209u8, 191u8, 99u8, 198u8, 145u8, 63u8, 126u8, 252u8, 229u8, 215u8, 179u8, 123u8, 246u8, 241u8, 255u8,
+    227u8, 219u8, 171u8, 75u8, 150u8, 49u8, 98u8, 196u8, 149u8, 55u8, 110u8, 220u8, 165u8, 87u8, 174u8, 65u8,
+    130u8, 25u8, 50u8, 100u8, 200u8, 141u8, 7u8, 14u8, 28u8, 56u8, 112u8, 224u8, 221u8, 167u8, 83u8, 166u8,
+    81u8, 162u8, 89u8, 178u8, 121u8, 242u8, 249u8, 239u8, 195u8, 155u8, 43u8, 86u8, 172u8, 69u8, 138u8, 9u8,
+    18u8, 36u8, 72u8, 144u8, 61u8, 122u8, 244u8, 245u8, 247u8, 243u8, 251u8, 235u8, 203u8, 139u8, 11u8, 22u8,
+    44u8, 88u8, 176u8, 125u8, 250u8, 233u8, 207u8, 131u8, 27u8, 54u8, 108u8, 216u8, 173u8, 71u8, 142u8, 1u8,
+    2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 29u8, 58u8, 116u8, 232u8, 205u8, 135u8, 19u8, 38u8, 76u8,
+    152u8, 45u8, 90u8, 180u8, 117u8, 234u8, 201u8, 143u8, 3u8, 6u8, 12u8, 24u8, 48u8, 96u8, 192u8, 157u8,
+    39u8, 78u8, 156u8, 37u8, 74u8, 148u8, 53u8, 106u8, 212u8, 181u8, 119u8, 238u8, 193u8, 159u8, 35u8, 70u8,
+    140u8, 5u8, 10u8, 20u8, 40u8, 80u8, 160u8, 93u8, 186u8, 105u8, 210u8, 185u8, 111u8, 222u8, 161u8, 95u8,
+    190u8, 97u8, 194u8, 153u8, 47u8, 94u8, 188u8, 101u8, 202u8, 137u8, 15u8, 30u8, 60u8, 120u8, 240u8, 253u8,
+    231u8, 211u8, 187u8, 107u8, 214u8, 177u8, 127u8, 254u8, 225u8, 223u8, 163u8, 91u8, 182u8, 113u8, 226u8, 217u8,
+    175u8, 67u8, 134u8, 17u8, 34u8, 68u8, 136u8, 13u8, 26u8, 52u8, 104u8, 208u8, 189u8, 103u8, 206u8, 129u8,
+    31u8, 62u8, 124u8, 248u8, 237u8, 199u8, 147u8, 59u8, 118u8, 236u8, 197u8, 151u8, 51u8, 102u8, 204u8, 133u8,
+    23u8, 46u8, 92u8, 184u8, 109u8, 218u8, 169u8, 79u8, 158u8, 33u8, 66u8, 132u8, 21u8, 42u8, 84u8, 168u8,
+    77u8, 154u8, 41u8, 82u8, 164u8, 85u8, 170u8, 73u8, 146u8, 57u8, 114u8, 228u8, 213u8, 183u8, 115u8, 230u8,
+    209u8, 191u8, 99u8, 198u8, 145u8, 63u8, 126u8, 252u8, 229u8, 215u8, 179u8, 123u8, 246u8, 241u8, 255u8, 227u8,
+    219u8, 171u8, 75u8, 150u8, 49u8, 98u8, 196u8, 149u8, 55u8, 110u8, 220u8, 165u8, 87u8, 174u8, 65u8, 130u8,
+    25u8, 50u8, 100u8, 200u8, 141u8, 7u8, 14u8, 28u8, 56u8, 112u8, 224u8, 221u8, 167u8, 83u8, 166u8, 81u8,
+    162u8, 89u8, 178u8, 121u8, 242u8, 249u8, 239u8, 195u8, 155u8, 43u8, 86u8, 172u8, 69u8, 138u8, 9u8, 18u8,
+    36u8, 72u8, 144u8, 61u8, 122u8, 244u8, 245u8, 247u8, 243u8, 251u8, 235u8, 203u8, 139u8, 11u8, 22u8, 44u8,
+    88u8, 176u8, 125u8, 250u8, 233u8, 207u8, 131u8, 27u8, 54u8, 108u8, 216u8, 173u8, 71u8, 142u8, 1u8, 2u8,
+]
+
+const GF_LOG: [u8; 256] = [
+    0u8, 0u8, 1u8, 25u8, 2u8, 50u8, 26u8, 198u8, 3u8, 223u8, 51u8, 238u8, 27u8, 104u8, 199u8, 75u8,
+    4u8, 100u8, 224u8, 14u8, 52u8, 141u8, 239u8, 129u8, 28u8, 193u8, 105u8, 248u8, 200u8, 8u8, 76u8, 113u8,
+    5u8, 138u8, 101u8, 47u8, 225u8, 36u8, 15u8, 33u8, 53u8, 147u8, 142u8, 218u8, 240u8, 18u8, 130u8, 69u8,
+    29u8, 181u8, 194u8, 125u8, 106u8, 39u8, 249u8, 185u8, 201u8, 154u8, 9u8, 120u8, 77u8, 228u8, 114u8, 166u8,
+    6u8, 191u8, 139u8, 98u8, 102u8, 221u8, 48u8, 253u8, 226u8, 152u8, 37u8, 179u8, 16u8, 145u8, 34u8, 136u8,
+    54u8, 208u8, 148u8, 206u8, 143u8, 150u8, 219u8, 189u8, 241u8, 210u8, 19u8, 92u8, 131u8, 56u8, 70u8, 64u8,
+    30u8, 66u8, 182u8, 163u8, 195u8, 72u8, 126u8, 110u8, 107u8, 58u8, 40u8, 84u8, 250u8, 133u8, 186u8, 61u8,
+    202u8, 94u8, 155u8, 159u8, 10u8, 21u8, 121u8, 43u8, 78u8, 212u8, 229u8, 172u8, 115u8, 243u8, 167u8, 87u8,
+    7u8, 112u8, 192u8, 247u8, 140u8, 128u8, 99u8, 13u8, 103u8, 74u8, 222u8, 237u8, 49u8, 197u8, 254u8, 24u8,
+    227u8, 165u8, 153u8, 119u8, 38u8, 184u8, 180u8, 124u8, 17u8, 68u8, 146u8, 217u8, 35u8, 32u8, 137u8, 46u8,
+    55u8, 63u8, 209u8, 91u8, 149u8, 188u8, 207u8, 205u8, 144u8, 135u8, 151u8, 178u8, 220u8, 252u8, 190u8, 97u8,
+    242u8, 86u8, 211u8, 171u8, 20u8, 42u8, 93u8, 158u8, 132u8, 60u8, 57u8, 83u8, 71u8, 109u8, 65u8, 162u8,
+    31u8, 45u8, 67u8, 216u8, 183u8, 123u8, 164u8, 118u8, 196u8, 23u8, 73u8, 236u8, 127u8, 12u8, 111u8, 246u8,
+    108u8, 161u8, 59u8, 82u8, 41u8, 157u8, 85u8, 170u8, 251u8, 96u8, 134u8, 177u8, 187u8, 204u8, 62u8, 90u8,
+    203u8, 89u8, 95u8, 176u8, 156u8, 169u8, 160u8, 81u8, 11u8, 245u8, 22u8, 235u8, 122u8, 117u8, 44u8, 215u8,
+    79u8, 174u8, 213u8, 233u8, 230u8, 231u8, 173u8, 232u8, 116u8, 214u8, 244u8, 234u8, 168u8, 80u8, 88u8, 175u8,
+]
+
+@inline
+priv fn ecc_ordinal(ecl: qr.core.EccLevel) -> u64 {
+    match ecl {
+        .L => 0u64,
+        .M => 1u64,
+        .Q => 2u64,
+        .H => 3u64,
+        .Auto => 1u64,
+    }
+}
+
+@inline
+priv fn format_bits(ecl: qr.core.EccLevel) -> u32 {
+    match ecl {
+        .L => 1u32,
+        .M => 0u32,
+        .Q => 3u32,
+        .H => 2u32,
+        .Auto => 0u32,
+    }
+}
+
+@inline
+priv fn table_get(table: [[u8; 41]; 4], ver: u64, ecl: qr.core.EccLevel) -> u64 {
+    table[ecc_ordinal(ecl)][ver].to_u64()
+}
+
+@inline
+pub fn get_num_raw_data_modules(ver: u64) -> u64 {
+    let result = (16u64 * ver + 128u64) * ver + 64u64
+    if ver >= 2u64 {
+        let numalign = ver / 7u64 + 2u64
+        result -= (25u64 * numalign - 10u64) * numalign - 55u64
+        if ver >= 7u64 { result -= 36u64 }
+    }
+    result
+}
+
+@inline
+pub fn get_num_data_codewords(ver: u64, ecl: qr.core.EccLevel) -> u64 {
+    get_num_raw_data_modules(ver) / 8u64
+        - table_get(ECC_CODEWORDS_PER_BLOCK, ver, ecl) * table_get(NUM_ERROR_CORRECTION_BLOCKS, ver, ecl)
+}
+
+@inline
+priv fn get_bit(x: u32, i: u32) -> bool {
+    ((x >> i) & 1u32) != 0u32
+}
+
+priv fn alignment_positions(ver: u64, size: u64) -> Vec<u64> {
+    if ver == 1u64 { return [] }
+    let numalign = ver / 7u64 + 2u64
+    let step = ((ver * 8u64 + numalign * 3u64 + 5u64) / (numalign * 4u64 - 4u64)) * 2u64
+    let out: Vec<u64> = Vec.with_capacity(numalign)
+    out.push(6u64)
+    let i: u64 = numalign - 1u64
+    while i > 0u64 {
+        i -= 1u64
+        out.push(size - 7u64 - i * step)
+    }
+    out
+}
+
+@inline
+priv fn set_function(mut m: qr.core.QrMatrix, x: i64, y: i64, is_dark: bool) {
+    if x < 0i64 || y < 0i64 { return }
+    let xx = x.to_u64()
+    let yy = y.to_u64()
+    if xx >= m.size || yy >= m.size { return }
+    let idx = yy * m.size + xx
+    m.modules[idx] = is_dark
+    m.is_function[idx] = true
+}
+
+priv fn draw_finder_pattern(mut m: qr.core.QrMatrix, cx: i64, cy: i64) {
+    let size = m.size.to_i64()
+    for dy in 0..9u64 {
+        let oy = dy.to_i64() - 4i64
+        let yy = cy + oy
+        if yy < 0i64 || yy >= size { continue }
+        let ay = if oy < 0i64 { -oy } else { oy }
+        let row = yy.to_u64() * m.size
+        for dx in 0..9u64 {
+            let ox = dx.to_i64() - 4i64
+            let xx = cx + ox
+            if xx < 0i64 || xx >= size { continue }
+            let ax = if ox < 0i64 { -ox } else { ox }
+            let dist = if ax > ay { ax } else { ay }
+            let idx = row + xx.to_u64()
+            m.modules[idx] = dist != 2i64 && dist != 4i64
+            m.is_function[idx] = true
+        }
+    }
+}
+
+priv fn draw_alignment_pattern(mut m: qr.core.QrMatrix, cx: u64, cy: u64) {
+    let size = m.size
+    for dy in 0..5u64 {
+        let yy = cy + dy - 2u64
+        let ay = if dy >= 2u64 { dy - 2u64 } else { 2u64 - dy }
+        let row = yy * size
+        for dx in 0..5u64 {
+            let xx = cx + dx - 2u64
+            let ax = if dx >= 2u64 { dx - 2u64 } else { 2u64 - dx }
+            let dist = if ax > ay { ax } else { ay }
+            let idx = row + xx
+            m.modules[idx] = dist != 1u64
+            m.is_function[idx] = true
+        }
+    }
+}
+
+priv fn format_codeword(ec_level: qr.core.EccLevel, mask: u8) -> u32 {
+    let data: u32 = (format_bits(ec_level) << 3u32) | mask.to_u32()
+    let rem: u32 = data
+    for _ in 0..10u64 {
+        rem = (rem << 1u32) ^ ((rem >> 9u32) * 0x537u32)
+    }
+    ((data << 10u32) | rem) ^ 0x5412u32
+}
+
+priv fn draw_format_bits(mut m: qr.core.QrMatrix, mask: u8) {
+    let bits = format_codeword(m.ec_level, mask)
+    let size = m.size
+    for i in 0..6u64 {
+        let idx = i * size + 8u64
+        m.modules[idx] = get_bit(bits, i.to_u32())
+        m.is_function[idx] = true
+    }
+    let idx7 = 7u64 * size + 8u64
+    m.modules[idx7] = get_bit(bits, 6u32)
+    m.is_function[idx7] = true
+    let idx8 = 8u64 * size + 8u64
+    m.modules[idx8] = get_bit(bits, 7u32)
+    m.is_function[idx8] = true
+    let idx9 = 8u64 * size + 7u64
+    m.modules[idx9] = get_bit(bits, 8u32)
+    m.is_function[idx9] = true
+    for i in 9..15u64 {
+        let idx = 8u64 * size + (14u64 - i)
+        m.modules[idx] = get_bit(bits, i.to_u32())
+        m.is_function[idx] = true
+    }
+    for i in 0..8u64 {
+        let idx = 8u64 * size + (size - 1u64 - i)
+        m.modules[idx] = get_bit(bits, i.to_u32())
+        m.is_function[idx] = true
+    }
+    for i in 8..15u64 {
+        let idx = (size - 15u64 + i) * size + 8u64
+        m.modules[idx] = get_bit(bits, i.to_u32())
+        m.is_function[idx] = true
+    }
+    let dark_idx = (size - 8u64) * size + 8u64
+    m.modules[dark_idx] = true
+    m.is_function[dark_idx] = true
+}
+
+priv fn draw_version(mut m: qr.core.QrMatrix) {
+    if m.version < 7u64 { return }
+    let data: u32 = m.version.to_u32()
+    let rem: u32 = data
+    for _ in 0..12u64 {
+        rem = (rem << 1u32) ^ ((rem >> 11u32) * 0x1F25u32)
+    }
+    let bits: u32 = (data << 12u32) | rem
+    for i in 0..18u64 {
+        let bit = get_bit(bits, i.to_u32())
+        let a = (m.size - 11u64 + i % 3u64).to_i64()
+        let b = (i / 3u64).to_i64()
+        set_function(mut m, a, b, bit)
+        set_function(mut m, b, a, bit)
+    }
+}
+
+priv fn draw_function_patterns(mut m: qr.core.QrMatrix) {
+    let size = m.size
+    for i in 0..size {
+        let dark = (i & 1u64) == 0u64
+        let v_idx = i * size + 6u64
+        let h_idx = 6u64 * size + i
+        m.modules[v_idx] = dark
+        m.is_function[v_idx] = true
+        m.modules[h_idx] = dark
+        m.is_function[h_idx] = true
+    }
+    let s = size.to_i64()
+    draw_finder_pattern(mut m, 3i64, 3i64)
+    draw_finder_pattern(mut m, s - 4i64, 3i64)
+    draw_finder_pattern(mut m, 3i64, s - 4i64)
+
+    let centers = alignment_positions(m.version, size)
+    let n = centers.len()
+    for i in 0..n {
+        for j in 0..n {
+            let skip = (i == 0u64 && j == 0u64)
+                || (i == 0u64 && j == n - 1u64)
+                || (i == n - 1u64 && j == 0u64)
+            if !skip {
+                draw_alignment_pattern(mut m, centers[i], centers[j])
+            }
+        }
+    }
+    m.alignment_centers = centers
+    draw_format_bits(mut m, 0u8)
+    draw_version(mut m)
+}
+
+// ---- Reed-Solomon over GF(2^8 / 0x11D) using log/exp tables + ring buffer ----
+
+@inline
+priv fn rs_mul_log(a: u8, b_log: u64) -> u8 {
+    if a == 0u8 { 0u8 } else { GF_EXP[GF_LOG[a.to_u64()].to_u64() + b_log] }
+}
+
+priv fn rs_compute_divisor_log(degree: u64) -> Vec<u8> {
+    let result = std.Vec.filled<u8>(degree, 0u8)
+    if degree > 0u64 { result[degree - 1u64] = 1u8 }
+    let root_log: u64 = 0u64
+    for _ in 0..degree {
+        for j in 0..degree {
+            let prod = rs_mul_log(result[j], root_log)
+            if j + 1u64 < degree {
+                result[j] = prod ^ result[j + 1u64]
+            } else {
+                result[j] = prod
+            }
+        }
+        root_log += 1u64
+        if root_log == 255u64 { root_log = 0u64 }
+    }
+    // All QR Reed-Solomon generator coefficients (degrees 1..30) are non-zero.
+    for j in 0..degree {
+        result[j] = GF_LOG[result[j].to_u64()]
+    }
+    result
+}
+
+priv fn rs_remainder_into(data: [u8], divisor_log: [u8], mut rem: [u8], mut out: [u8]) {
+    let n = divisor_log.len()
+    for j in 0..n { rem[j] = 0u8 }
+    let head: u64 = 0u64
+    for b in data {
+        let factor = b ^ rem[head]
+        rem[head] = 0u8
+        head += 1u64
+        if head == n { head = 0u64 }
+        if factor == 0u8 { continue }
+        let flog = GF_LOG[factor.to_u64()].to_u64()
+        let first_len = n - head
+        for j in 0..first_len {
+            rem[head + j] = rem[head + j] ^ GF_EXP[flog + divisor_log[j].to_u64()]
+        }
+        for j in 0..head {
+            rem[j] = rem[j] ^ GF_EXP[flog + divisor_log[first_len + j].to_u64()]
+        }
+    }
+    let first_len = n - head
+    for j in 0..first_len { out[j] = rem[head + j] }
+    for j in 0..head { out[first_len + j] = rem[j] }
+}
+
+priv fn add_ecc_and_interleave(ver: u64, ecl: qr.core.EccLevel, data: [u8]) -> Vec<u8> {
+    let numblocks = table_get(NUM_ERROR_CORRECTION_BLOCKS, ver, ecl)
+    let blockecclen = table_get(ECC_CODEWORDS_PER_BLOCK, ver, ecl)
+    let rawcodewords = get_num_raw_data_modules(ver) / 8u64
+    let numshortblocks = numblocks - rawcodewords % numblocks
+    let shortblocklen = rawcodewords / numblocks
+    let shortdatlen = shortblocklen - blockecclen
+
+    let rsdiv = rs_compute_divisor_log(blockecclen)
+    let rem_buf = std.Vec.filled<u8>(blockecclen, 0u8)
+    let ecc_flat = std.Vec.filled<u8>(numblocks * blockecclen, 0u8)
+    let result = std.Vec.filled<u8>(rawcodewords, 0u8)
+
+    let k: u64 = 0u64
+    let ecc_row_base: u64 = 0u64
+    for i in 0..numblocks {
+        let extra = if i >= numshortblocks { 1u64 } else { 0u64 }
+        let datlen = shortdatlen + extra
+        let block_data = data[k..k + datlen]
+        let rem_slice = rem_buf.view_of_mut()
+        let out_slice = ecc_flat.items.slice_mut(ecc_row_base, ecc_row_base + blockecclen)
+        rs_remainder_into(block_data, rsdiv.view_of(), mut rem_slice, mut out_slice)
+
+        // Interleave data codewords straight into result.
+        for j in 0..shortdatlen {
+            result[j * numblocks + i] = block_data[j]
+        }
+        if extra == 1u64 {
+            result[shortdatlen * numblocks + (i - numshortblocks)] = block_data[shortdatlen]
+        }
+        k += datlen
+        ecc_row_base += blockecclen
+    }
+
+    // Interleave ECC codewords straight into result.
+    let ecc_out_base = data.len()
+    for j in 0..blockecclen {
+        let dst = ecc_out_base + j * numblocks
+        for i in 0..numblocks {
+            result[dst + i] = ecc_flat[i * blockecclen + j]
+        }
+    }
+    result
+}
+
+priv fn draw_codewords(mut m: qr.core.QrMatrix, data: [u8]) {
+    let size = m.size
+    let byte_i: u64 = 0u64
+    let data_len = data.len()
+    let cur_byte: u32 = if data_len > 0u64 { data[0u64].to_u32() } else { 0u32 }
+    let bit_mask: u32 = 128u32
+    let right: i64 = size.to_i64() - 1i64
+    while right >= 1i64 {
+        if right == 6i64 { right = 5i64 }
+        let upward = ((right + 1i64) & 2i64) == 0i64
+        let rx = right.to_u64()
+        for vert in 0..size {
+            let y = if upward { size - 1u64 - vert } else { vert }
+            let row = y * size
+            let idx0 = row + rx
+            if !m.is_function[idx0] && byte_i < data_len {
+                m.modules[idx0] = (cur_byte & bit_mask) != 0u32
+                bit_mask = bit_mask >> 1u32
+                if bit_mask == 0u32 {
+                    bit_mask = 128u32
+                    byte_i += 1u64
+                    if byte_i < data_len { cur_byte = data[byte_i].to_u32() }
+                }
+            }
+            let idx1 = idx0 - 1u64
+            if !m.is_function[idx1] && byte_i < data_len {
+                m.modules[idx1] = (cur_byte & bit_mask) != 0u32
+                bit_mask = bit_mask >> 1u32
+                if bit_mask == 0u32 {
+                    bit_mask = 128u32
+                    byte_i += 1u64
+                    if byte_i < data_len { cur_byte = data[byte_i].to_u32() }
+                }
+            }
+        }
+        right -= 2i64
+    }
+}
+
+priv fn apply_mask(mut m: qr.core.QrMatrix, mask: u8) {
+    let size = m.size
+    for y in 0..size {
+        let row = y * size
+        match mask {
+            0u8 => {
+                let x = y & 1u64
+                while x < size {
+                    let idx = row + x
+                    if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                    x += 2u64
+                }
+            }
+            1u8 => {
+                if (y & 1u64) == 0u64 {
+                    for x in 0..size {
+                        let idx = row + x
+                        if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                    }
+                }
+            }
+            2u8 => {
+                let x: u64 = 0u64
+                while x < size {
+                    let idx = row + x
+                    if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                    x += 3u64
+                }
+            }
+            3u8 => {
+                let x = (3u64 - (y % 3u64)) % 3u64
+                while x < size {
+                    let idx = row + x
+                    if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                    x += 3u64
+                }
+            }
+            4u8 => {
+                let y2 = y / 2u64
+                let x = if (y2 & 1u64) == 0u64 { 0u64 } else { 3u64 }
+                while x < size {
+                    let end = if x + 3u64 < size { x + 3u64 } else { size }
+                    for xx in x..end {
+                        let idx = row + xx
+                        if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                    }
+                    x += 6u64
+                }
+            }
+            5u8 => {
+                let y2 = y % 2u64
+                let y3 = y % 3u64
+                if y2 == 0u64 && y3 == 0u64 {
+                    for x in 0..size {
+                        let idx = row + x
+                        if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                    }
+                } else {
+                    for x in 0..size {
+                        if ((x * y) % 2u64) + ((x * y) % 3u64) == 0u64 {
+                            let idx = row + x
+                            if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                        }
+                    }
+                }
+            }
+            6u8 => {
+                for x in 0..size {
+                    let xy = x * y
+                    if ((xy % 2u64) + (xy % 3u64)) % 2u64 == 0u64 {
+                        let idx = row + x
+                        if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                    }
+                }
+            }
+            _ => {
+                for x in 0..size {
+                    if (((x + y) % 2u64) + ((x * y) % 3u64)) % 2u64 == 0u64 {
+                        let idx = row + x
+                        if !m.is_function[idx] { m.modules[idx] = !m.modules[idx] }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Bitboard mask evaluation & penalty scoring ----
+
+// Precomputed period-6 mask bitboards: [mask * 18 + phase * 3 + word].
+const MASK_PAT_R: [u64; 144] = [
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x4924924924924924u64, 0x2492492492492492u64, 0x9249249249249249u64,
+    0x2492492492492492u64, 0x9249249249249249u64, 0x4924924924924924u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x4924924924924924u64, 0x2492492492492492u64, 0x9249249249249249u64,
+    0x2492492492492492u64, 0x9249249249249249u64, 0x4924924924924924u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64,
+    0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x1041041041041041u64, 0x4104104104104104u64, 0x0410410410410410u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x1041041041041041u64, 0x4104104104104104u64, 0x0410410410410410u64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0xb6db6db6db6db6dbu64, 0xdb6db6db6db6db6du64, 0x6db6db6db6db6db6u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xdb6db6db6db6db6du64, 0x6db6db6db6db6db6u64, 0xb6db6db6db6db6dbu64,
+    0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64,
+    0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64,
+]
+
+const MASK_PAT_C: [u64; 144] = [
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x4924924924924924u64, 0x2492492492492492u64, 0x9249249249249249u64,
+    0x2492492492492492u64, 0x9249249249249249u64, 0x4924924924924924u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x4924924924924924u64, 0x2492492492492492u64, 0x9249249249249249u64,
+    0x2492492492492492u64, 0x9249249249249249u64, 0x4924924924924924u64,
+    0x3333333333333333u64, 0x3333333333333333u64, 0x3333333333333333u64,
+    0x3333333333333333u64, 0x3333333333333333u64, 0x3333333333333333u64,
+    0x3333333333333333u64, 0x3333333333333333u64, 0x3333333333333333u64,
+    0xccccccccccccccccu64, 0xccccccccccccccccu64, 0xccccccccccccccccu64,
+    0xccccccccccccccccu64, 0xccccccccccccccccu64, 0xccccccccccccccccu64,
+    0xccccccccccccccccu64, 0xccccccccccccccccu64, 0xccccccccccccccccu64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x1041041041041041u64, 0x4104104104104104u64, 0x0410410410410410u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x9249249249249249u64, 0x4924924924924924u64, 0x2492492492492492u64,
+    0x1041041041041041u64, 0x4104104104104104u64, 0x0410410410410410u64,
+    0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0xb6db6db6db6db6dbu64, 0xdb6db6db6db6db6du64, 0x6db6db6db6db6db6u64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0xdb6db6db6db6db6du64, 0x6db6db6db6db6db6u64, 0xb6db6db6db6db6dbu64,
+    0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64,
+    0x5555555555555555u64, 0x5555555555555555u64, 0x5555555555555555u64,
+    0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64, 0xe38e38e38e38e38eu64,
+    0x1c71c71c71c71c71u64, 0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64,
+    0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64, 0xaaaaaaaaaaaaaaaau64,
+    0x71c71c71c71c71c7u64, 0xc71c71c71c71c71cu64, 0x1c71c71c71c71c71u64,
+    0xe38e38e38e38e38eu64, 0x8e38e38e38e38e38u64, 0x38e38e38e38e38e3u64,
+]
+
+@inline
+priv fn set_bit_bb(mut rows: [u64], words: u64, x: u64, y: u64, dark: bool) {
+    let idx = y * words + (x >> 6u64)
+    let bit = 1u64 << (x & 63u64)
+    if dark {
+        rows[idx] = rows[idx] | bit
+    } else {
+        rows[idx] = rows[idx] & (bit ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    }
+}
+
+priv fn write_format_bits_bb(mut rows: [u64], words: u64, size: u64, ec_level: qr.core.EccLevel, mask: u8) {
+    let bits = format_codeword(ec_level, mask)
+    for i in 0..6u64 {
+        set_bit_bb(mut rows, words, 8u64, i, get_bit(bits, i.to_u32()))
+    }
+    set_bit_bb(mut rows, words, 8u64, 7u64, get_bit(bits, 6u32))
+    set_bit_bb(mut rows, words, 8u64, 8u64, get_bit(bits, 7u32))
+    set_bit_bb(mut rows, words, 7u64, 8u64, get_bit(bits, 8u32))
+    for i in 9..15u64 {
+        set_bit_bb(mut rows, words, 14u64 - i, 8u64, get_bit(bits, i.to_u32()))
+    }
+    for i in 0..8u64 {
+        set_bit_bb(mut rows, words, size - 1u64 - i, 8u64, get_bit(bits, i.to_u32()))
+    }
+    for i in 8..15u64 {
+        set_bit_bb(mut rows, words, 8u64, size - 15u64 + i, get_bit(bits, i.to_u32()))
+    }
+    set_bit_bb(mut rows, words, 8u64, size - 8u64, true)
+}
+
+@inline
+priv fn finder_count(h0: i64, h1: i64, h2: i64, h3: i64, h4: i64, h5: i64, h6: i64) -> i64 {
+    let n = h1
+    if n <= 0i64 || h2 != n || h3 != n * 3i64 || h4 != n || h5 != n {
+        return 0i64
+    }
+    let count: i64 = 0i64
+    if h0 >= n * 4i64 && h6 >= n { count += 1i64 }
+    if h6 >= n * 4i64 && h0 >= n { count += 1i64 }
+    count
+}
+
+/// Scores a single bit-packed line (length `size`) for N1 (runs >= 5) and N3 (finder 1:1:3:1:1).
+/// Jumps transition-to-transition using hardware `trailing_zeros`.
+priv fn score_line_bb(line: [u64], size: u64) -> i64 {
+    let score: i64 = 0i64
+    let sz = size.to_i64()
+    let run_color: u64 = 0u64 // 0 = light, 1 = dark
+    let run: i64 = 0i64
+    let h0: i64 = 0i64
+    let h1: i64 = 0i64
+    let h2: i64 = 0i64
+    let h3: i64 = 0i64
+    let h4: i64 = 0i64
+    let h5: i64 = 0i64
+    let h6: i64 = 0i64
+
+    let pos: u64 = 0u64
+    while pos < size {
+        let w_idx = pos >> 6u64
+        let shift = pos & 63u64
+        let rem = size - pos
+        let avail = 64u64 - shift
+        let chunk = if rem < avail { rem } else { avail }
+        let w = line[w_idx] >> shift
+        let flip = if run_color == 0u64 { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+        let diff = w ^ flip
+        let step = std.u64.trailing_zeros(diff)
+        if step >= chunk {
+            run += chunk.to_i64()
+            pos += chunk
+        } else {
+            run += step.to_i64()
+            pos += step
+            // Transition detected at `pos`: finalize previous run.
+            if run >= 5i64 {
+                score += 3i64 + (run - 5i64)
+            }
+            if h0 == 0i64 { run += sz }
+            h6 = h5
+            h5 = h4
+            h4 = h3
+            h3 = h2
+            h2 = h1
+            h1 = h0
+            h0 = run
+            if run_color == 0u64 {
+                score += finder_count(h0, h1, h2, h3, h4, h5, h6) * 40i64
+            }
+            run_color = run_color ^ 1u64
+            run = 0i64
+        }
+    }
+    if run >= 5i64 {
+        score += 3i64 + (run - 5i64)
+    }
+    if run_color == 1u64 {
+        if h0 == 0i64 { run += sz }
+        h6 = h5
+        h5 = h4
+        h4 = h3
+        h3 = h2
+        h2 = h1
+        h1 = h0
+        h0 = run
+        run = 0i64
+    }
+    run += sz
+    if h0 == 0i64 { run += sz }
+    h6 = h5
+    h5 = h4
+    h4 = h3
+    h3 = h2
+    h2 = h1
+    h1 = h0
+    h0 = run
+    score + finder_count(h0, h1, h2, h3, h4, h5, h6) * 40i64
+}
+
+priv fn score_line_u64(raw_word: u64, size: u64) -> i64 {
+    let score: i64 = 0i64
+    let sz = size.to_i64()
+    let run_color: u64 = 0u64
+    let run: i64 = 0i64
+    let h0: i64 = 0i64
+    let h1: i64 = 0i64
+    let h2: i64 = 0i64
+    let h3: i64 = 0i64
+    let h4: i64 = 0i64
+    let h5: i64 = 0i64
+    let h6: i64 = 0i64
+    let pos: u64 = 0u64
+    let w = raw_word
+    while pos < size {
+        let rem = size - pos
+        let flip = if run_color == 0u64 { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+        let step = std.u64.trailing_zeros(w ^ flip)
+        if step >= rem {
+            run += rem.to_i64()
+            break
+        }
+        run += step.to_i64()
+        pos += step
+        w = w >> step
+        if run >= 5i64 {
+            score += 3i64 + (run - 5i64)
+        }
+        if h0 == 0i64 { run += sz }
+        h6 = h5
+        h5 = h4
+        h4 = h3
+        h3 = h2
+        h2 = h1
+        h1 = h0
+        h0 = run
+        if run_color == 0u64 {
+            score += finder_count(h0, h1, h2, h3, h4, h5, h6) * 40i64
+        }
+        run_color = run_color ^ 1u64
+        run = 0i64
+    }
+    if run >= 5i64 {
+        score += 3i64 + (run - 5i64)
+    }
+    if run_color == 1u64 {
+        if h0 == 0i64 { run += sz }
+        h6 = h5
+        h5 = h4
+        h4 = h3
+        h3 = h2
+        h2 = h1
+        h1 = h0
+        h0 = run
+        run = 0i64
+    }
+    run += sz
+    if h0 == 0i64 { run += sz }
+    h6 = h5
+    h5 = h4
+    h4 = h3
+    h3 = h2
+    h2 = h1
+    h1 = h0
+    h0 = run
+    score + finder_count(h0, h1, h2, h3, h4, h5, h6) * 40i64
+}
+
+priv fn score_bitboard(rows: [u64], cols: [u64], words: u64, size: u64, last_mask: u64) -> i64 {
+    let _ = last_mask
+    if words == 1u64 {
+        let result: i64 = 0i64
+        let dark: i64 = 0i64
+        for y in 0..size {
+            let rw = rows[y]
+            result += score_line_u64(rw, size)
+            dark += std.u64.popcount(rw).to_i64()
+        }
+        for x in 0..size {
+            result += score_line_u64(cols[x], size)
+        }
+        let pairs_mask = (1u64 << (size - 1u64)) - 1u64
+        let prev = rows[0u64]
+        for y in 1..size {
+            let cur = rows[y]
+            let all_dark = prev & cur & (prev >> 1u64) & (cur >> 1u64)
+            let np = prev ^ 0xFFFF_FFFF_FFFF_FFFFu64
+            let nc = cur ^ 0xFFFF_FFFF_FFFF_FFFFu64
+            let all_light = np & nc & (np >> 1u64) & (nc >> 1u64)
+            result += std.u64.popcount((all_dark | all_light) & pairs_mask).to_i64() * 3i64
+            prev = cur
+        }
+        let total = (size * size).to_i64()
+        let diff = dark * 20i64 - total * 10i64
+        let abs_diff = if diff < 0i64 { -diff } else { diff }
+        let k = (abs_diff + total - 1i64) / total - 1i64
+        return result + k * 10i64
+    }
+    let result: i64 = 0i64
+    let dark: i64 = 0i64
+    for y in 0..size {
+        let base = y * words
+        let row_slice = rows[base..base + words]
+        result += score_line_bb(row_slice, size)
+        for w in 0..words {
+            dark += std.u64.popcount(row_slice[w]).to_i64()
+        }
+    }
+    for x in 0..size {
+        let base = x * words
+        result += score_line_bb(cols[base..base + words], size)
+    }
+    // 2x2 uniform blocks using bitwise ops + popcount.
+    let pairs_last = size - 1u64 - ((words - 1u64) * 64u64)
+    let pairs_last_mask = if pairs_last >= 64u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << pairs_last) - 1u64 }
+    for y in 0..size - 1u64 {
+        let r0_base = y * words
+        let r1_base = r0_base + words
+        for w in 0..words {
+            let a0 = rows[r0_base + w]
+            let a1 = rows[r1_base + w]
+            let b0 = if w + 1u64 < words {
+                (a0 >> 1u64) | ((rows[r0_base + w + 1u64] & 1u64) << 63u64)
+            } else {
+                a0 >> 1u64
+            }
+            let b1 = if w + 1u64 < words {
+                (a1 >> 1u64) | ((rows[r1_base + w + 1u64] & 1u64) << 63u64)
+            } else {
+                a1 >> 1u64
+            }
+            let m_mask = if w + 1u64 == words { pairs_last_mask } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+            let all_dark = a0 & a1 & b0 & b1
+            let all_light = (a0 ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (a1 ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (b0 ^ 0xFFFF_FFFF_FFFF_FFFFu64) & (b1 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+            let blocks = (all_dark | all_light) & m_mask
+            result += std.u64.popcount(blocks).to_i64() * 3i64
+        }
+    }
+    // Dark/light balance.
+    let total = (size * size).to_i64()
+    let diff = dark * 20i64 - total * 10i64
+    let abs_diff = if diff < 0i64 { -diff } else { diff }
+    let k = (abs_diff + total - 1i64) / total - 1i64
+    result + k * 10i64
+}
+
+priv fn select_best_mask_bb(m: qr.core.QrMatrix) -> u8 {
+    let size = m.size
+    let words = (size + 63u64) >> 6u64
+    let last_bits = size - ((words - 1u64) * 64u64)
+    let last_mask = if last_bits >= 64u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << last_bits) - 1u64 }
+
+    let total_words = size * words
+    let base_rows = std.Vec.filled<u64>(total_words, 0u64)
+    let data_rows = std.Vec.filled<u64>(total_words, 0u64)
+    let base_cols = std.Vec.filled<u64>(total_words, 0u64)
+    let data_cols = std.Vec.filled<u64>(total_words, 0u64)
+    for y in 0..size {
+        let row_off = y * size
+        let rbase = y * words
+        let y_bit = 1u64 << (y & 63u64)
+        let y_word = y >> 6u64
+        for x in 0..size {
+            let idx = row_off + x
+            let x_word = x >> 6u64
+            let x_bit = 1u64 << (x & 63u64)
+            if m.modules[idx] {
+                base_rows[rbase + x_word] = base_rows[rbase + x_word] | x_bit
+                base_cols[x * words + y_word] = base_cols[x * words + y_word] | y_bit
+            }
+            if !m.is_function[idx] {
+                data_rows[rbase + x_word] = data_rows[rbase + x_word] | x_bit
+                data_cols[x * words + y_word] = data_cols[x * words + y_word] | y_bit
+            }
+        }
+    }
+
+    let trial_rows = std.Vec.filled<u64>(total_words, 0u64)
+    let trial_cols = std.Vec.filled<u64>(total_words, 0u64)
+    let min_penalty: i64 = 0x7FFF_FFFFi64
+    let best_mask: u8 = 0u8
+    for i in 0..8u64 {
+        let mask = i.to_u8()
+        let m_base = i * 18u64
+        let phase: u64 = 0u64
+        for y in 0..size {
+            let base = y * words
+            let pbase = m_base + phase * 3u64
+            for w in 0..words {
+                let idx = base + w
+                trial_rows[idx] = base_rows[idx] ^ (MASK_PAT_R[pbase + w] & data_rows[idx])
+                trial_cols[idx] = base_cols[idx] ^ (MASK_PAT_C[pbase + w] & data_cols[idx])
+            }
+            phase += 1u64
+            if phase == 6u64 { phase = 0u64 }
+        }
+        let t_rows = trial_rows.view_of_mut()
+        let t_cols = trial_cols.view_of_mut()
+        write_format_bits_bb(mut t_rows, words, size, m.ec_level, mask)
+        // Update format bit positions in transposed column bitboard.
+        let fbits = format_codeword(m.ec_level, mask)
+        for fi in 0..6u64 {
+            set_bit_bb(mut t_cols, words, fi, 8u64, get_bit(fbits, fi.to_u32()))
+        }
+        set_bit_bb(mut t_cols, words, 7u64, 8u64, get_bit(fbits, 6u32))
+        set_bit_bb(mut t_cols, words, 8u64, 8u64, get_bit(fbits, 7u32))
+        set_bit_bb(mut t_cols, words, 8u64, 7u64, get_bit(fbits, 8u32))
+        for fi in 9..15u64 {
+            set_bit_bb(mut t_cols, words, 8u64, 14u64 - fi, get_bit(fbits, fi.to_u32()))
+        }
+        for fi in 0..8u64 {
+            set_bit_bb(mut t_cols, words, 8u64, size - 1u64 - fi, get_bit(fbits, fi.to_u32()))
+        }
+        for fi in 8..15u64 {
+            set_bit_bb(mut t_cols, words, size - 15u64 + fi, 8u64, get_bit(fbits, fi.to_u32()))
+        }
+        set_bit_bb(mut t_cols, words, size - 8u64, 8u64, true)
+
+        let penalty = score_bitboard(trial_rows.view_of(), trial_cols.view_of(), words, size, last_mask)
+        if penalty < min_penalty {
+            min_penalty = penalty
+            best_mask = mask
+        }
+    }
+    best_mask
+}
+
+/// Returns the function-module bitmap for a version (true = structural module).
+pub fn function_mask(version: u64) -> Vec<bool> {
+    let size = version * 4u64 + 17u64
+    let m = QrMatrix {
+        version,
+        size,
+        ec_level: EccLevel.M,
+        modules: std.Vec.filled<bool>(size * size, false),
+        mask: 0u8,
+        alignment_centers: [],
+        is_function: std.Vec.filled<bool>(size * size, false),
+    }
+    draw_function_patterns(mut m)
+    m.is_function
+}
+
+priv fn encode_codewords(ver: u64, ecl: qr.core.EccLevel, data: [u8]) -> qr.core.QrMatrix {
+    let size = ver * 4u64 + 17u64
+    let n = size * size
+    let m = QrMatrix {
+        version: ver,
+        size,
+        ec_level: ecl,
+        modules: std.Vec.filled<bool>(n, false),
+        mask: 0u8,
+        alignment_centers: [],
+        is_function: std.Vec.filled<bool>(n, false),
+    }
+    draw_function_patterns(mut m)
+    let all = add_ecc_and_interleave(ver, ecl, data)
+    draw_codewords(mut m, all.view_of())
+
+    let best_mask = select_best_mask_bb(m)
+    m.mask = best_mask
+    apply_mask(mut m, best_mask)
+    draw_format_bits(mut m, best_mask)
+    m
+}
+
+/// Builds a QR matrix for `content` in byte mode.
+pub fn encode(content: str, ecc: qr.core.EccLevel, overlay: qr.core.Overlay) -> qr.core.QrMatrix fails { qr.core.EncodeError } {
+    let level = match ecc {
+        .Auto => if overlay is .Image { EccLevel.H } else { EccLevel.M },
+        .L => EccLevel.L,
+        .M => EccLevel.M,
+        .Q => EccLevel.Q,
+        .H => EccLevel.H,
+    }
+    let nbytes = content.len()
+    if nbytes > 65535u64 {
+        fail EncodeError { message: "This payload is too long for a QR code." }
+    }
+
+    let chosen: u64 = 0u64
+    let start_ver: u64 = if nbytes > 255u64 { 10u64 } else { 1u64 }
+    for ver in start_ver..=40u64 {
+        let ccbits: u64 = if ver <= 9u64 { 8u64 } else { 16u64 }
+        let used = 4u64 + ccbits + nbytes * 8u64
+        let cap = get_num_data_codewords(ver, level) * 8u64
+        if used <= cap {
+            chosen = ver
+            break
+        }
+    }
+    if chosen == 0u64 {
+        fail EncodeError { message: "This payload is too long for a QR code at this error correction level." }
+    }
+
+    // Pack mode (0100), character count, content bytes, terminator, and padding directly into bytes.
+    let cap_bytes = get_num_data_codewords(chosen, level)
+    let data: Vec<u8> = Vec.with_capacity(cap_bytes)
+    let carry: u8 = 0u8
+    if chosen <= 9u64 {
+        data.push(0x40u8 | (nbytes >> 4u64).to_u8())
+        carry = (nbytes & 0x0Fu64).to_u8()
+    } else {
+        data.push(0x40u8 | (nbytes >> 12u64).to_u8())
+        data.push(((nbytes >> 4u64) & 0xFFu64).to_u8())
+        carry = (nbytes & 0x0Fu64).to_u8()
+    }
+    let src: [u8] = content
+    for b in src {
+        data.push((carry << 4u8) | (b >> 4u8))
+        carry = b & 0x0Fu8
+    }
+    if data.len() < cap_bytes {
+        data.push(carry << 4u8)
+    }
+    let pad_toggle = false
+    while data.len() < cap_bytes {
+        data.push(if pad_toggle { 0x11u8 } else { 0xECu8 })
+        pad_toggle = !pad_toggle
+    }
+    encode_codewords(chosen, level, data.view_of())
+}

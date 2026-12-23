@@ -1,0 +1,136 @@
+namespace qr.core
+
+pub fn bench_encode_v2(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let m = qr.core.encode("https://example.com?utm_source=x&id=1", .M, .None) catch { _ => return 0u64 }
+        acc = acc.wrapping_add(m.size)
+    }
+    acc
+}
+
+pub fn bench_encode_v16(mut b: std.perf.Bencher) -> u64 {
+    let payload = std.text.repeat("a", 300u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let m = qr.core.encode(payload, .Q, .None) catch { _ => return 0u64 }
+        acc = acc.wrapping_add(m.size)
+    }
+    acc
+}
+
+pub fn bench_encode_v30(mut b: std.perf.Bencher) -> u64 {
+    let payload = std.text.repeat("https://example.com/item?id=12345&k=v;", 35u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let m = qr.core.encode(payload, .M, .None) catch { _ => return 0u64 }
+        acc = acc.wrapping_add(m.size)
+    }
+    acc
+}
+
+pub fn bench_render_svg_classy_v2(mut b: std.perf.Bencher) -> u64 {
+    let m = qr.core.encode("https://example.com", .M, .None) catch { _ => return 0u64 }
+    let cfg = qr.core.VectorRenderConfig.default()
+    let acc: u64 = 0u64
+    while b.step() {
+        let svg = qr.core.render_svg(m, cfg)
+        acc = acc.wrapping_add(svg.len())
+    }
+    acc
+}
+
+pub fn bench_render_svg_classy_v16(mut b: std.perf.Bencher) -> u64 {
+    let payload = std.text.repeat("a", 300u64)
+    let m = qr.core.encode(payload, .Q, .None) catch { _ => return 0u64 }
+    let cfg = qr.core.VectorRenderConfig.default()
+    let acc: u64 = 0u64
+    while b.step() {
+        let svg = qr.core.render_svg(m, cfg)
+        acc = acc.wrapping_add(svg.len())
+    }
+    acc
+}
+
+pub fn bench_render_svg_square_v16(mut b: std.perf.Bencher) -> u64 {
+    let payload = std.text.repeat("a", 300u64)
+    let m = qr.core.encode(payload, .Q, .None) catch { _ => return 0u64 }
+    let cfg = qr.core.VectorRenderConfig { module_shape: .Square, ..qr.core.VectorRenderConfig.default() }
+    let acc: u64 = 0u64
+    while b.step() {
+        let svg = qr.core.render_svg(m, cfg)
+        acc = acc.wrapping_add(svg.len())
+    }
+    acc
+}
+
+pub fn bench_contrast_ratio(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = qr.core.contrast_ratio("#008b99", "#ffffff")
+        acc = acc.wrapping_add(r.to_bits())
+    }
+    acc
+}
+
+pub fn bench_inspect_url(mut b: std.perf.Bencher) -> u64 {
+    let url = "https://example.com/page?utm_source=twitter&utm_medium=cpc&fbclid=12345&gclid=abc&keep=me&id=42#top"
+    let acc: u64 = 0u64
+    while b.step() {
+        match qr.core.inspect_url_query(url) {
+            .Some(q) => acc = acc.wrapping_add(q.tracking_param_count),
+            .None => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_sanitize_vcard(mut b: std.perf.Bencher) -> u64 {
+    let p = qr.core.Payload.VCard {
+        first_name: "John"
+        last_name: "Doe;Jr."
+        phone: "+1-555-019-2834"
+        email: "john@example.com"
+        organization: "Acme, Inc."
+        title: "Staff Engineer"
+        url: "example.com"
+        note: "VIP client\nLine 2"
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let s = p.sanitize()
+        acc = acc.wrapping_add(s.cleaned_bytes)
+    }
+    acc
+}
+
+pub fn bench_rasterize_512(mut b: std.perf.Bencher) -> u64 {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None) catch { _ => return 0u64 }
+    let acc: u64 = 0u64
+    while b.step() {
+        let img = qr.core.rasterize_matrix(m, 512u64, [0u8, 0u8, 0u8, 255u8], [255u8, 255u8, 255u8, 255u8], 2u64)
+        acc = acc.wrapping_add(img.pixels.len())
+    }
+    acc
+}
+
+pub fn bench_export_png_512(mut b: std.perf.Bencher) -> u64 {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None) catch { _ => return 0u64 }
+    let acc: u64 = 0u64
+    while b.step() {
+        let png = qr.core.export_matrix_png(m, 512u64, [0u8, 0u8, 0u8, 255u8], [255u8, 255u8, 255u8, 255u8], 2u64, .Some("Sample QR"))
+        acc = acc.wrapping_add(png.len())
+    }
+    acc
+}
+
+pub fn bench_verify_rgba_512(mut b: std.perf.Bencher) -> u64 {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None) catch { _ => return 0u64 }
+    let img = qr.core.rasterize_matrix(m, 512u64, [0u8, 0u8, 0u8, 255u8], [255u8, 255u8, 255u8, 255u8], 2u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let r = qr.core.verify_rgba(img.width, img.height, img.pixels.view_of(), "https://den1zz.dev", "#000000", "#FFFFFF")
+        acc = acc.wrapping_add(r.contrast_ratio.to_bits())
+    }
+    acc
+}

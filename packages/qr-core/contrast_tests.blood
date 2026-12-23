@@ -1,0 +1,17 @@
+namespace qr.core
+
+test "black on white is maximum contrast" {
+    let ratio = qr.core.contrast_ratio("#000000", "#FFFFFF")
+    assert ratio > 20.5 && ratio < 21.5
+}
+
+test "identical colours have unit contrast" {
+    let ratio = qr.core.contrast_ratio("#008b99", "#008b99")
+    assert ratio > 0.9999 && ratio < 1.0001
+}
+
+test "invalid colours are treated as black" {
+    assert qr.core.relative_luminance("not-a-colour") == 0.0
+    assert qr.core.relative_luminance("#fff") == 0.0
+    assert qr.core.relative_luminance("000000") == qr.core.relative_luminance("#000000")
+}

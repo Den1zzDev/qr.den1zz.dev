@@ -1,0 +1,10 @@
+Package {
+    name: "qr-server"
+    version: "0.1.0"
+    src: "."
+    entry: "qr.server.main"
+    deps: [
+        Dep { name: "qr-core", source: .Path { path: "../qr-core" } }
+        Dep { name: "image", source: .Blood }
+    ]
+}

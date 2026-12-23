@@ -1,0 +1,80 @@
+namespace qr.core
+
+test "produces a complete svg document" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let svg = qr.core.render_svg(m, qr.core.VectorRenderConfig.default())
+    assert svg.starts_with("<svg")
+    assert svg.ends_with("</svg>")
+    assert svg.contains("<path")
+    assert svg.contains("<title>QR Code</title>")
+}
+
+test "default quiet zone is four modules" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let config = qr.core.VectorRenderConfig.default()
+    let expected_width = (m.size + 8u64).to_f64() * config.scale
+    let svg = qr.core.render_svg(m, config)
+    assert config.margin_modules == 4u64
+    assert svg.contains("width=\"${std.text.fmt_f64_fixed(expected_width, 2u64)}\"")
+}
+
+test "square modules merge horizontal runs" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let config = qr.core.VectorRenderConfig {
+        module_shape: .Square
+        scale: 10.0
+        margin_modules: 0u64
+        ..qr.core.VectorRenderConfig.default()
+    }
+    let svg = qr.core.render_svg(m, config)
+    assert svg.contains("h 20.00") || svg.contains("h 30.00") || svg.contains("h 40.00")
+}
+
+test "every module shape renders a path" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    for shape in [qr.core.ModuleShape.Classy, .Smooth, .Dots, .Square] {
+        let config = qr.core.VectorRenderConfig { module_shape: shape, ..qr.core.VectorRenderConfig.default() }
+        let svg = qr.core.render_svg(m, config)
+        assert svg.contains("<path")
+    }
+}
+
+test "centre logo is embedded and masked" {
+    let m = qr.core.encode("https://example.com", .H, .Image)?
+    let config = qr.core.VectorRenderConfig {
+        logo: .Some(qr.core.LogoConfig {
+            data_url: "data:image/png;base64,AAAA"
+            shape: .Rounded
+            scale_percent: 22.0
+        })
+        ..qr.core.VectorRenderConfig.default()
+    }
+    let svg = qr.core.render_svg(m, config)
+    assert svg.contains("<clipPath id=\"logo-clip\">")
+    assert svg.contains("<image href=\"data:image/png;base64,AAAA\"")
+}
+
+test "gradient definition is emitted" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let config = qr.core.VectorRenderConfig {
+        gradient: .Some(qr.core.GradientConfig.Linear {
+            angle: 45.0
+            color_start: "#000000"
+            color_end: "#00f0ff"
+        })
+        ..qr.core.VectorRenderConfig.default()
+    }
+    let svg = qr.core.render_svg(m, config)
+    assert svg.contains("<linearGradient id=\"qr-grad\"")
+    assert svg.contains("url(#qr-grad)")
+}
+
+test "call to action adds height" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    let config = qr.core.VectorRenderConfig {
+        cta: .Some(qr.core.CtaBannerConfig { text: "scan me", font_size: 18.0, color: "#ffffff" })
+        ..qr.core.VectorRenderConfig.default()
+    }
+    let svg = qr.core.render_svg(m, config)
+    assert svg.contains(">SCAN ME</text>")
+}

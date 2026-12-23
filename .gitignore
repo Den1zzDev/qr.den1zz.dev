@@ -1,7 +1,11 @@
 target/
 dist/
+!packages/qr-frontend/dist/
+packages/qr-frontend/dist/*
+!packages/qr-frontend/dist/app.wasm
 crates/qr-frontend/dist/
 crates/qr-server/pkg/
+.blood/
 **/*.rs.bk
 .DS_Store
 *.swp

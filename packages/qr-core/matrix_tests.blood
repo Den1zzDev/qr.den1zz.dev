@@ -1,0 +1,86 @@
+namespace qr.core
+
+test "generates a usable matrix" {
+    let m = qr.core.encode("https://den1zz.dev", .Auto, .None)?
+    assert m.version >= 1u64 && m.version <= 40u64
+    assert m.size == m.version * 4u64 + 17u64
+    assert m.ec_level == qr.core.EccLevel.M
+    assert m.is_dark(0u64, 0u64)
+    assert !m.is_dark(7u64, 7u64)
+    assert m.is_in_finder(0u64, 0u64)
+    assert !m.is_in_finder(8u64, 8u64)
+}
+
+test "logo overlay raises error correction to H" {
+    let m = qr.core.encode("https://example.com", .Auto, .Image)?
+    assert m.ec_level == qr.core.EccLevel.H
+}
+
+test "matrix matches the reference byte-mode encoding" {
+    let m = qr.core.encode("https://den1zz.dev", .M, .None)?
+    assert m.version == 2u64 && m.size == 25u64 && m.mask == 2u8
+    let want: [str; 25] = [
+        "1111111001111010101111111",
+        "1000001000110111101000001",
+        "1011101010110001101011101",
+        "1011101010011001001011101",
+        "1011101010110100101011101",
+        "1000001010000111001000001",
+        "1111111010101010101111111",
+        "0000000011100101100000000",
+        "1011111000101011001111100",
+        "1110110101011000100100010",
+        "0110111001000001011001011",
+        "0100000000100010111100001",
+        "0001011001000000011010111",
+        "1011010001001110000101010",
+        "1000011110000111010111011",
+        "1010100010001100000110001",
+        "1001101001001010111110100",
+        "0000000010000000100011000",
+        "1111111001011000101010111",
+        "1000001011110010100011000",
+        "1011101010110001111110101",
+        "1011101011101111101011111",
+        "1011101010000111110001101",
+        "1000001001101100101111001",
+        "1111111010001010011111111",
+    ]
+    for y in 0..25u64 {
+        let row = ""
+        for x in 0..25u64 {
+            row.push(if m.is_dark(x, y) { "1" } else { "0" })
+        }
+        assert row == want[y]
+    }
+}
+
+@overflow(wrap)
+priv fn matrix_hash(m: qr.core.QrMatrix) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    for y in 0..m.size {
+        for x in 0..m.size {
+            h = h ^ (if m.is_dark(x, y) { 1u64 } else { 0u64 })
+            h = h * 1099511628211u64
+        }
+    }
+    h
+}
+
+test "longer matrices with alignment and version blocks match the reference" {
+    let a = qr.core.encode(std.text.repeat("a", 100u64), .M, .None)?
+    assert a.version == 6u64 && a.size == 41u64 && a.mask == 1u8
+    assert matrix_hash(a) == 0x63f3aa18efb4f9a7u64
+    let b = qr.core.encode(std.text.repeat("b", 300u64), .Q, .None)?
+    assert b.version == 16u64 && b.size == 81u64 && b.mask == 2u8
+    assert matrix_hash(b) == 0x431f3c6c766ab7fau64
+}
+
+test "empty-ish and long payloads encode across versions" {
+    let m = qr.core.encode("hello world", .L, .None)?
+    assert m.version == 1u64
+    let long = std.text.repeat("a", 500u64)
+    let big = qr.core.encode(long, .M, .None)?
+    assert big.version > 10u64
+    assert big.is_dark(6u64, 8u64) == big.is_dark(6u64, 8u64)
+}
