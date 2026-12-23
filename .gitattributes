@@ -1,8 +1,8 @@
 # GitHub Linguist language overrides
-# Keep repository language statistics focused on Rust application code
-vercel-build.sh linguist-vendored
+# Keep repository language statistics focused on Blood application code
+packages/qr-frontend/build.sh linguist-vendored
 *.css linguist-vendored
 *.js linguist-vendored
 *.js linguist-generated=true
-crates/qr-frontend/public/** linguist-vendored
-crates/qr-frontend/public/** linguist-generated=true
+packages/qr-frontend/web/** linguist-vendored
+packages/qr-frontend/web/** linguist-generated=true

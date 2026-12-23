@@ -1,6 +1,6 @@
 # QR Code Studio
 
-QR Code Studio is a QR code generator that runs in the browser. It is written in Rust and compiled to WebAssembly with Leptos. Generation, styling, contrast checks, and export all happen in the tab; the studio sends no payload data over the network.
+QR Code Studio is a QR code generator that runs in the browser. It is written in Blood and compiled to WebAssembly. Generation, styling, contrast checks, and export all happen in the tab; the studio sends no payload data over the network.
 
 Live site: [qr.den1zz.dev](https://qr.den1zz.dev)
 
@@ -14,13 +14,13 @@ Live site: [qr.den1zz.dev](https://qr.den1zz.dev)
 - **Keyboard support**: native radio and file inputs, a keyboard-operable content-type menu, a skip link, and visible focus rings.
 - **Mobile quick actions**: below 1024 pixels, a fixed bar shows the current code and the PNG export once the preview scrolls out of view.
 
-The studio checks contrast. It does not decode the generated code in the browser. The Axum server crate exposes a separate `POST /api/verify` endpoint that rasterises and decodes an image with `rqrr`; the static deployment does not call it. Test-scan exported files before a print run.
+The studio checks contrast. It does not decode the generated code in the browser. The optional local server (`packages/qr-server`) exposes a separate `POST /api/verify` endpoint that decodes images with the Blood `image` package and checks them against the shared core verifier; the static deployment does not call it. Test-scan exported files before a print run.
 
 ## Payload details
 
 | Type | Format | Notes |
 |---|---|---|
-| Link | URL | Adds `https://` when the scheme is missing. Finds and removes `utm_*`, `fbclid`, `gclid`, and `mc_eid` tracking parameters. |
+| Link | URL | Adds `https://` when the scheme is missing. Counts query parameters and identifies tracking parameters (`utm_*`, `fbclid`, `gclid`, `mc_eid`, and similar) so they can be removed. |
 | Text | UTF-8 | Preserves line breaks, emoji, and non-Latin scripts. |
 | Wi-Fi | `WIFI:S:...;T:...;P:...;;` | WPA, WEP, and open networks. Supports hidden SSIDs and escapes `\`, `;`, `,`, `:`, and `"`. |
 | Contact | vCard 3.0 | Structured name, company, title, phone, email, website, address, and note. |
@@ -35,126 +35,93 @@ The preview footer summarises Wi-Fi, vCard, email, and crypto payloads instead o
 
 ```
 .
-├── crates
-│   ├── qr-core      # Payload encoders, QR matrix, SVG renderer, PNG export, contrast, verifier
-│   ├── qr-frontend  # Leptos application, pages, and browser helpers
-│   └── qr-server    # Axum server with streaming SSR and verification endpoints
-├── crates/qr-frontend/input.css       # Tailwind source and the component layer
-├── crates/qr-frontend/public          # Icons, manifest, service worker, font, social image
-├── vercel-build.sh                    # Static build for Vercel
-└── vercel.json                        # Header and routing configuration
+├── packages
+│   ├── qr-core       # Payload encoders, QR matrix, SVG renderer, PNG export, contrast, verifier, benchmarks
+│   ├── qr-frontend   # Blood WASM render engine, static web shell, build script, prebuilt app.wasm
+│   │   ├── frontend.blood
+│   │   ├── web       # index.html, app.js, style.css, manifest, service worker, fonts, icons
+│   │   └── dist/app.wasm
+│   └── qr-server     # Blood HTTP/1.1 server with asset cache, vector API, and verifier API
+├── package.lock      # Locked Blood dependency graph (image package for qr-server)
+├── workspace.blood   # Blood workspace manifest
+└── vercel.json       # Build, header, and routing configuration
 ```
 
 The site is a single page. One centred column, 45rem at its widest, stacks the payload, preview, shapes, palette, and logo trays in the order the work happens. There is no two-column desktop layout. The code sits in a black matted viewfinder inside the preview tray, on a square stage with a two-module quiet zone, and the stage switches to a checkerboard when the background is transparent. Below 1024 pixels, a fixed quick-action bar keeps the PNG export reachable once the preview scrolls out of view.
 
+The browser runs the QR engine from `packages/qr-frontend/frontend.blood`, compiled to WebAssembly and called from `packages/qr-frontend/web/app.js`. The engine handles sanitising, matrix encoding, styling, contrast checks, and SVG generation. The surrounding HTML, CSS, and JavaScript own the controls, accessibility, service worker, logo loading, and clipboard and canvas download flows.
+
 ## Prerequisites
 
-- [Rust](https://rustup.rs/) stable toolchain
-- WebAssembly target:
-  ```bash
-  rustup target add wasm32-unknown-unknown
-  ```
-- `wasm-bindgen-cli` 0.2.128. The CLI version must match the `wasm-bindgen` crate in `Cargo.lock`:
-  ```bash
-  cargo install wasm-bindgen-cli --version 0.2.128
-  ```
-- Node.js 20 or newer for the Tailwind build.
+- Blood 0.0.19. `packages/qr-frontend/build.sh` downloads the release build to `~/.local/blood` automatically when `blood` is not on `PATH`; set `BLOOD` to use a specific binary.
+- Clang 16 or newer for local WebAssembly builds. Set `BLOOD_CC` to use a different compiler. When Clang is unavailable, `build.sh` reuses the committed `packages/qr-frontend/dist/app.wasm` and still builds the static shell.
+- Python 3 for the CSS minify-and-inline step.
+- Bun, or Node.js 20 or newer with `npx`, to minify the JavaScript assets.
+- Network access on the first build for `blood pkg fetch` (the locked `image` package used by `qr-server`).
 
 ## Build the static site
 
-1. Compile the stylesheet:
-   ```bash
-   npx --yes tailwindcss@3 \
-     -i crates/qr-frontend/input.css \
-     --content "./crates/qr-frontend/src/**/*.rs" \
-     --minify \
-     -o crates/qr-frontend/dist/style.css
-   ```
-
-2. Compile the WebAssembly client:
-   ```bash
-   cargo build -p qr-frontend --target wasm32-unknown-unknown --features hydrate
-   mkdir -p crates/qr-frontend/dist
-   wasm-bindgen \
-     --target web \
-     --out-dir crates/qr-frontend/dist \
-     --no-typescript \
-     target/wasm32-unknown-unknown/debug/qr_frontend.wasm
-   ```
-
-3. Copy the static assets and pre-render the HTML shell:
-   ```bash
-   cp -r crates/qr-frontend/public/* crates/qr-frontend/dist/
-   cargo run -p qr-frontend --bin prerender --features ssr -- crates/qr-frontend/dist
-   ```
-
-4. Serve the output:
-   ```bash
-   python3 -m http.server 4321 --directory crates/qr-frontend/dist
-   ```
-
-Open `http://localhost:4321`. Use a local server rather than opening `index.html` directly, because WebAssembly and the clipboard need an HTTP origin.
-
-`./vercel-build.sh` runs the same steps in release mode, then optimises the bundle with `wasm-opt` and minifies the JavaScript with `esbuild`.
-
-## Run the Axum server
-
-The server renders the same application and adds the QR API endpoints. Build the stylesheet and copy the static assets into `dist` first, because the server serves `/style.css` and `/fonts` from there.
-
 ```bash
-npx --yes tailwindcss@3 \
-  -i crates/qr-frontend/input.css \
-  --content "./crates/qr-frontend/src/**/*.rs" \
-  --minify \
-  -o crates/qr-frontend/dist/style.css
-cp -r crates/qr-frontend/public/* crates/qr-frontend/dist/
-
-cargo build -p qr-frontend --target wasm32-unknown-unknown --features hydrate
-mkdir -p crates/qr-server/pkg
-wasm-bindgen \
-  --target web \
-  --out-dir crates/qr-server/pkg \
-  --no-typescript \
-  target/wasm32-unknown-unknown/debug/qr_frontend.wasm
-
-cargo run -p qr-server
+./packages/qr-frontend/build.sh
+python3 -m http.server 4321 --directory packages/qr-frontend/dist
 ```
 
-The server listens on `http://127.0.0.1:4321` by default. Set `PORT` to change it, `PKG_DIR` to point at a different client bundle, `STYLE_PATH` to override the stylesheet, and `FONT_DIR` to override the font directory.
+Open `http://localhost:4321`. Use a local server rather than opening `index.html` directly, because WebAssembly streaming and the clipboard need an HTTP origin.
+
+`build.sh` compiles `frontend.blood` and `qr-core` to `app.wasm` with `--opt s --lto thin`, copies `packages/qr-frontend/web/` into `dist/`, minifies `app.js` and `sw.js`, minifies and inlines `style.css` into `index.html`, and removes the standalone stylesheet. Only `packages/qr-frontend/dist/app.wasm` is committed from the output directory; the rest of `dist/` is generated.
+
+## Run the local server
+
+Build the static site first so `packages/qr-frontend/dist` exists, then run the server package:
+
+```bash
+./packages/qr-frontend/build.sh
+blood run packages/qr-server
+```
+
+If `build.sh` installed Blood itself, run `~/.local/blood/blood run packages/qr-server` or add `~/.local/blood` to `PATH`.
+
+The server preloads the static directory into memory at startup and listens on port 4321 by default. Set `PORT` to change the port, and `DIST_DIR` to point at a different static directory. It serves gzip-compressed assets with `xxh64` ETags, `304` responses, Keep-Alive connections, and single-syscall vectored sends.
 
 Endpoints:
 
 - `GET /health` returns `OK`.
-- `POST /api/generate/vector` accepts a payload and render configuration and returns an SVG.
-- `POST /api/verify` accepts a base64 image and the expected payload, then returns a verification report.
+- `POST /api/generate/vector` accepts a JSON payload and render configuration and returns JSON with the generated SVG and sanitised-content metadata.
+- `POST /api/verify` accepts a base64 image and expected payload, decodes the image with the Blood `image` package, and returns a verification report.
+
+All other `GET` requests serve files from the static directory with SPA fallback for extensionless routes. `GET` on a missing asset returns `404`, `POST` is limited to the API routes, and path traversal segments are rejected.
 
 ## Checks
 
 Run the same checks as CI before opening a pull request:
 
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo check --workspace --all-targets
+blood pkg fetch
+blood check
+blood test
+./packages/qr-frontend/build.sh
 ```
 
-The core crate has unit tests for URL sanitising, payload escaping, amount normalisation, contrast maths, SVG output, PNG metadata, and scan verification.
+`blood test` runs 39 workspace tests: 35 in `qr-core` (URL sanitising, payload escaping, amount normalisation, contrast maths, SVG output, PNG metadata, matrix reference vectors, and scan verification) and 4 in `qr-server` (API, PNG export, verification, and malformed input). The build step regenerates the static bundle and verifies the output in CI.
+
+The benchmark harness lives in `packages/qr-core/qr_bench.blood`; run it with `blood bench packages/qr-core/qr_bench.blood`.
 
 ## Deployment
 
 The project builds to static files and deploys on Vercel:
 
-- Build command: `./vercel-build.sh`
-- Output directory: `crates/qr-frontend/dist`
+- Build command: `./packages/qr-frontend/build.sh`
+- Output directory: `packages/qr-frontend/dist`
 
-`vercel.json` sets caching for hashed assets, disables framing, sends `nosniff`, and applies a content security policy that allows the inline bootstrap, the self-hosted font, the WebAssembly module, and local image data only. The service worker uses a network-first strategy with a 2.5-second timeout and falls back to the cache when offline.
+On Vercel the build container may lack Clang 16 or newer. In that case `build.sh` reuses the committed `packages/qr-frontend/dist/app.wasm` while still minifying and inlining the static shell; push a fresh `app.wasm` from a local build whenever the Blood sources change.
+
+`vercel.json` sets framing denial, `nosniff`, `X-XSS-Protection`, a permissions policy, and a content security policy that allows the inline bootstrap, the self-hosted font, the WebAssembly module, and local image data only. It also sets caching for `app.wasm`, `index.html`, JavaScript assets, and the service worker, keeps the legacy `/blood` alias pointed at the Blood deployment, and applies the SPA fallback. The service worker uses a network-first strategy with a 2.5-second timeout and falls back to the cache when offline.
 
 ## Fonts and assets
 
-The studio self-hosts Maple Mono as a subsetted variable WOFF2. The font is licensed under the SIL Open Font License 1.1, and the licence text ships at `crates/qr-frontend/public/fonts/OFL.txt`.
+The studio self-hosts Maple Mono as a subsetted variable WOFF2 at `packages/qr-frontend/web/fonts/maple-mono.woff2`. The font is licensed under the SIL Open Font License 1.1, and the licence text ships at `packages/qr-frontend/web/fonts/OFL.txt`.
 
-The icons are inline SVG drawn on a 24-unit grid with a 1.6-unit stroke. The social image and PWA icons are committed under `crates/qr-frontend/public`.
+The icons are inline SVG drawn on a 24-unit grid with a 1.6-unit stroke, in `packages/qr-frontend/web/index.html` and `app.js`. The social image and PWA icons are committed under `packages/qr-frontend/web`.
 
 ## Contributing
 

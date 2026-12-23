@@ -197,7 +197,7 @@ The palette is black on black with one electric cyan. Surfaces are separated by 
 
 ## Typography
 
-**Display Font:** Maple Mono, self-hosted variable WOFF2 at `public/fonts/maple-mono.woff2`
+**Display Font:** Maple Mono, self-hosted variable WOFF2 at `packages/qr-frontend/web/fonts/maple-mono.woff2`
 **Body Font:** Maple Mono (with ui-monospace, SFMono-Regular, Menlo, monospace)
 **Label/Mono Font:** Maple Mono
 
@@ -248,7 +248,7 @@ Trays and the viewfinder use 16 pixels. Fields and option rows use 10 pixels, an
 
 ### Masthead
 - **Wordmark:** centred h1 with a home link. `qr.` is Signal Cyan, the domain is white. It is not a link row and it carries no badge, LED, or header icon.
-- **Tagline:** `Local, client-side QR studio built in pure Rust & WebAssembly.` It carries the privacy claim without a status chip.
+- **Tagline:** `Local, client-side QR studio built in pure Blood & WebAssembly.` It carries the privacy claim without a status chip.
 
 ### Footer
 - **Rule:** none. The footer is centred text on the page background: the MIT line, then a cyan `GitHub repository` link.
@@ -299,7 +299,7 @@ Trays and the viewfinder use 16 pixels. Fields and option rows use 10 pixels, an
 - **Status pill:** above the viewfinder, centred, Sunken Black with a Control Line border, 11-pixel tabular text. It carries a 6-pixel LED, the state (`Contrast passes` or `Low contrast`), the three ratios, and the version, matrix size, and error level. Below 480px the ratios and separators hide and the pill keeps the state and metadata, wrapping to two centred lines when the width cannot hold both; the ratios stay available in the palette.
 - **Viewfinder:** a 16-pixel stage, black mat, 20-pixel inner padding, a one-pixel inset ring, and an inset vignette. The code is square and can grow to 25rem. The white margin inside the SVG is the two-module quiet zone, not CSS padding.
 - **Transparent:** the mat becomes the light checkerboard so black modules stay visible and the exported transparency is obvious.
-- **Caveat:** one line under the stage. It says `Contrast checked. Test-scan before printing.`, switches to `Contrast checked against white.` when the background is transparent, and turns amber with `Contrast is below 3:1. Adjust the palette before exporting.` when a role fails. A transparent failure keeps the white surface in the sentence.
+- **Caveat:** one line under the stage. It says `Contrast checked. Test-scan before printing.`, switches to `Contrast checked against white. Test-scan before printing.` when the background is transparent, and turns amber with `Contrast is below 3:1. Adjust the palette before exporting.` when a role fails. A transparent failure says `Contrast is below 3:1 against white. Adjust the palette before exporting.`
 - **Export size:** the segmented pills, the physical print size at 300 dpi, then a two-column grid: Download PNG and Download SVG, Copy PNG and Copy SVG.
 - **Notice:** a 20-pixel line under the grid, rendered only while a message exists. 12-pixel text, green for success and rose for failure, announced through the global live region.
 
@@ -362,5 +362,5 @@ The detector reports zero findings on this build. Three choices are intentional 
 
 - `cadd240` reference build: 7 findings with `--no-config` (2 low-contrast, 3 dark-glow, 1 nested-cards, 1 skipped-heading).
 - Previous HEAD: 7 findings with `--no-config` (7 cramped-padding).
-- This build: 0 findings at 1440 with `detect crates/qr-frontend/dist/index.html --no-config --json`.
-- With design context, the same scan is 0. Without the three scoped Preflight ignores in `.impeccable/config.json`, it reports only Tailwind Preflight's vendor defaults (`#e5e7eb`, `#9ca3af`, Apple Color Emoji). SFMono-Regular is part of the declared type stack.
+- This build: 0 findings at 1440 with `detect packages/qr-frontend/dist/index.html --no-config --json`.
+- With design context, the same scan is 0. The stylesheet is hand-written in `packages/qr-frontend/web/style.css`; `.impeccable/config.json` carries no Tailwind Preflight defaults because Tailwind is not part of the build. SFMono-Regular is part of the declared type stack.

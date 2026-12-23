@@ -16,7 +16,7 @@ qr.den1zz.dev is a QR code studio that runs entirely in the browser. It turns a 
 
 ## Positioning
 
-The entire generator, styler, and contrast checker is Rust compiled to WebAssembly, with no server round trip and no analytics. A hosted QR service cannot truthfully make that claim while also seeing the payload. The studio also shows the real cost of each styling decision: contrast ratios are recomputed per region and the export includes a compact two-module quiet zone.
+The entire generator, styler, and contrast checker is Blood compiled to WebAssembly, with no server round trip and no analytics. A hosted QR service cannot truthfully make that claim while also seeing the payload. The studio also shows the real cost of each styling decision: contrast ratios are recomputed per region and the export includes a compact two-module quiet zone.
 
 ## Operating Context
 
@@ -32,8 +32,8 @@ The entire generator, styler, and contrast checker is Rust compiled to WebAssemb
 - Styling: four module shapes, three eye frame shapes, three eye dot shapes, independent colours for modules, eye frame, eye dot, and background, transparent background, and an optional centre logo. Palette hex values can be copied from the readout.
 - Encoding: automatic error correction selection, raised to level H when a logo is present.
 - Export: PNG at 512, 1024, or 2048 pixels, PNG clipboard copy, SVG download, and SVG clipboard copy.
-- Scannability: WCAG contrast ratio for each coloured region against the background, with a 3:1 minimum. The browser build does not decode the generated code; the server crate exposes a separate verification endpoint.
-- Constraints: no `unsafe` code in the workspace, no server dependency for the deployed site, no third-party analytics or fonts loaded at runtime.
+- Scannability: WCAG contrast ratio for each coloured region against the background, with a 3:1 minimum. The browser build does not decode the generated code; the optional local server package exposes a separate verification endpoint for that.
+- Constraints: only the locked `image` package is an external dependency (used by `qr-server`), the deployed site has no server dependency, and no third-party analytics or fonts load at runtime.
 - Undecided: whether the browser build should run the full rasterised scan verifier before export. The current copy does not claim that it does.
 
 ## Brand Commitments
@@ -46,9 +46,10 @@ The entire generator, styler, and contrast checker is Rust compiled to WebAssemb
 ## Evidence on Hand
 
 - `README.md` documents the payload formats, styling options, export formats, and deployment shape.
-- `crates/qr-core/src/*` contains the tested payload encoders, matrix generator, SVG renderer, PNG exporter, contrast maths, and verifier.
-- `crates/qr-frontend/src/*` contains the studio UI and the reactive state.
-- The live site at https://qr.den1zz.dev is the reference rendering. No customer quotes, benchmarks, or usage metrics exist; future work must not invent them.
+- `packages/qr-core/*.blood` contains the tested payload encoders, matrix generator, SVG renderer, PNG exporter, contrast maths, verifier, and benchmark harness.
+- `packages/qr-frontend/frontend.blood` contains the WASM render engine and `packages/qr-frontend/web/*` contains the static studio UI.
+- `packages/qr-server/server.blood` contains the optional local HTTP server and verification endpoints.
+- The live site at https://qr.den1zz.dev is the reference rendering. Performance measurements live in the benchmark harness; no customer quotes or usage metrics exist, and future work must not invent them.
 
 ## Product Principles
 
