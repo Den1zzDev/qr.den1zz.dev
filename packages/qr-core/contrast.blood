@@ -73,6 +73,40 @@ const SRGB_LINEAR: [f64; 256] = [
     0.9734452903984125, 0.9822505503331171, 0.9911020971138298, 1.0,
 ]
 
+const HEX_LUT: [u8; 256] = [
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+    16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8,
+]
+
+@inline(always)
+priv fn fast_hex_lum(bytes: [u8], start: u64) -> f64 {
+    let v0 = HEX_LUT[bytes[start].to_u64()].to_u32()
+    let v1 = HEX_LUT[bytes[start + 1u64].to_u64()].to_u32()
+    let v2 = HEX_LUT[bytes[start + 2u64].to_u64()].to_u32()
+    let v3 = HEX_LUT[bytes[start + 3u64].to_u64()].to_u32()
+    let v4 = HEX_LUT[bytes[start + 4u64].to_u64()].to_u32()
+    let v5 = HEX_LUT[bytes[start + 5u64].to_u64()].to_u32()
+    if ((v0 | v1 | v2 | v3 | v4 | v5) & 0xF0u32) != 0u32 { return 0.0 }
+    let r = SRGB_LINEAR[((v0 << 4u32) | v1).to_u64()]
+    let g = SRGB_LINEAR[((v2 << 4u32) | v3).to_u64()]
+    let b = SRGB_LINEAR[((v4 << 4u32) | v5).to_u64()]
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 @inline
 priv fn hex_value(b: u8) -> u32 {
     if b >= '0' && b <= '9' { return (b - '0').to_u32() }
@@ -84,6 +118,9 @@ priv fn hex_value(b: u8) -> u32 {
 /// Returns the WCAG 2.1 relative luminance of a `#RRGGBB` colour.
 pub fn relative_luminance(hex: str) -> f64 {
     let bytes: [u8] = hex
+    if bytes.len() == 7u64 && bytes[0u64] == '#' {
+        return fast_hex_lum(bytes, 1u64)
+    }
     let start: u64 = 0u64
     let end = bytes.len()
     while start < end && bytes[start] <= ' ' { start += 1u64 }
@@ -113,5 +150,10 @@ pub fn contrast_from_luminance(a: f64, b: f64) -> f64 {
 
 /// Returns the WCAG 2.1 contrast ratio between two `#RRGGBB` colours.
 pub fn contrast_ratio(first: str, second: str) -> f64 {
+    let a: [u8] = first
+    let b: [u8] = second
+    if a.len() == 7u64 && b.len() == 7u64 && a[0u64] == '#' && b[0u64] == '#' {
+        return contrast_from_luminance(fast_hex_lum(a, 1u64), fast_hex_lum(b, 1u64))
+    }
     contrast_from_luminance(relative_luminance(first), relative_luminance(second))
 }

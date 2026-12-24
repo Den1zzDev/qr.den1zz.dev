@@ -133,6 +133,44 @@ const WIFI_STOP_HI: [u8; 16] = [0u8, 0u8, 20u8, 10u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0
 const VCARD_STOP_LO: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 2u8, 5u8, 16u8, 0u8, 0u8]
 const VCARD_STOP_HI: [u8; 16] = [24u8, 0u8, 4u8, 2u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
 
+const VCARD_ESC: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 5u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+const WIFI_STOP: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
 // Lookup table for RFC 3986 unreserved characters [A-Za-z0-9\-._~].
 const RFC3986_UNRESERVED: [u8; 256] = [
     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
@@ -182,13 +220,36 @@ priv fn is_tracking_param_bytes(bytes: [u8]) -> bool {
     if c0 == 'i' && starts_with_ci(bytes, b"itm_") { return true }
 
     match n {
-        2u64 => ascii_eq_ci_bytes(bytes, b"si") || ascii_eq_ci_bytes(bytes, b"sr") || ascii_eq_ci_bytes(bytes, b"ei")
-        3u64 => ascii_eq_ci_bytes(bytes, b"_ga") || ascii_eq_ci_bytes(bytes, b"_gl") || ascii_eq_ci_bytes(bytes, b"ref") || ascii_eq_ci_bytes(bytes, b"tag") || ascii_eq_ci_bytes(bytes, b"spm") || ascii_eq_ci_bytes(bytes, b"scm") || ascii_eq_ci_bytes(bytes, b"qid") || ascii_eq_ci_bytes(bytes, b"ved") || ascii_eq_ci_bytes(bytes, b"usg")
-        4u64 => ascii_eq_ci_bytes(bytes, b"ref_") || ascii_eq_ci_bytes(bytes, b"rdid")
-        5u64 => ascii_eq_ci_bytes(bytes, b"gclid") || ascii_eq_ci_bytes(bytes, b"dclid") || ascii_eq_ci_bytes(bytes, b"_hsmi")
-        6u64 => ascii_eq_ci_bytes(bytes, b"fbclid") || ascii_eq_ci_bytes(bytes, b"gbraid") || ascii_eq_ci_bytes(bytes, b"wbraid") || ascii_eq_ci_bytes(bytes, b"mc_cid") || ascii_eq_ci_bytes(bytes, b"mc_eid") || ascii_eq_ci_bytes(bytes, b"twclid") || ascii_eq_ci_bytes(bytes, b"source") || ascii_eq_ci_bytes(bytes, b"igshid") || ascii_eq_ci_bytes(bytes, b"ysclid") || ascii_eq_ci_bytes(bytes, b"sc_cid") || ascii_eq_ci_bytes(bytes, b"ttclid") || ascii_eq_ci_bytes(bytes, b"_hsenc") || ascii_eq_ci_bytes(bytes, b"dchild") || ascii_eq_ci_bytes(bytes, b"utm_id")
-        7u64 => ascii_eq_ci_bytes(bytes, b"msclkid") || ascii_eq_ci_bytes(bytes, b"ref_src") || ascii_eq_ci_bytes(bytes, b"ref_url") || ascii_eq_ci_bytes(bytes, b"vero_id") || ascii_eq_ci_bytes(bytes, b"feature")
-        9u64 => ascii_eq_ci_bytes(bytes, b"source_id") || ascii_eq_ci_bytes(bytes, b"vero_conv")
+        2u64 => (c0 == 's' && (ascii_eq_ci_bytes(bytes, b"si") || ascii_eq_ci_bytes(bytes, b"sr")))
+            || (c0 == 'e' && ascii_eq_ci_bytes(bytes, b"ei"))
+        3u64 => (c0 == '_' && (ascii_eq_ci_bytes(bytes, b"_ga") || ascii_eq_ci_bytes(bytes, b"_gl")))
+            || (c0 == 'r' && ascii_eq_ci_bytes(bytes, b"ref"))
+            || (c0 == 't' && ascii_eq_ci_bytes(bytes, b"tag"))
+            || (c0 == 's' && (ascii_eq_ci_bytes(bytes, b"spm") || ascii_eq_ci_bytes(bytes, b"scm")))
+            || (c0 == 'q' && ascii_eq_ci_bytes(bytes, b"qid"))
+            || (c0 == 'v' && ascii_eq_ci_bytes(bytes, b"ved"))
+            || (c0 == 'u' && ascii_eq_ci_bytes(bytes, b"usg"))
+        4u64 => c0 == 'r' && (ascii_eq_ci_bytes(bytes, b"ref_") || ascii_eq_ci_bytes(bytes, b"rdid"))
+        5u64 => (c0 == 'g' && ascii_eq_ci_bytes(bytes, b"gclid"))
+            || (c0 == 'd' && ascii_eq_ci_bytes(bytes, b"dclid"))
+            || (c0 == '_' && ascii_eq_ci_bytes(bytes, b"_hsmi"))
+        6u64 => (c0 == 'f' && ascii_eq_ci_bytes(bytes, b"fbclid"))
+            || (c0 == 'g' && ascii_eq_ci_bytes(bytes, b"gbraid"))
+            || (c0 == 'w' && ascii_eq_ci_bytes(bytes, b"wbraid"))
+            || (c0 == 'm' && (ascii_eq_ci_bytes(bytes, b"mc_cid") || ascii_eq_ci_bytes(bytes, b"mc_eid")))
+            || (c0 == 't' && (ascii_eq_ci_bytes(bytes, b"twclid") || ascii_eq_ci_bytes(bytes, b"ttclid")))
+            || (c0 == 's' && (ascii_eq_ci_bytes(bytes, b"source") || ascii_eq_ci_bytes(bytes, b"sc_cid")))
+            || (c0 == 'i' && ascii_eq_ci_bytes(bytes, b"igshid"))
+            || (c0 == 'y' && ascii_eq_ci_bytes(bytes, b"ysclid"))
+            || (c0 == '_' && ascii_eq_ci_bytes(bytes, b"_hsenc"))
+            || (c0 == 'd' && ascii_eq_ci_bytes(bytes, b"dchild"))
+            || (c0 == 'u' && ascii_eq_ci_bytes(bytes, b"utm_id"))
+        7u64 => (c0 == 'm' && ascii_eq_ci_bytes(bytes, b"msclkid"))
+            || (c0 == 'r' && (ascii_eq_ci_bytes(bytes, b"ref_src") || ascii_eq_ci_bytes(bytes, b"ref_url")))
+            || (c0 == 'v' && ascii_eq_ci_bytes(bytes, b"vero_id"))
+            || (c0 == 'f' && ascii_eq_ci_bytes(bytes, b"feature"))
+        9u64 => (c0 == 's' && ascii_eq_ci_bytes(bytes, b"source_id"))
+            || (c0 == 'v' && ascii_eq_ci_bytes(bytes, b"vero_conv"))
         10u64 => ascii_eq_ci_bytes(bytes, b"utm_source")
         13u64 => ascii_eq_ci_bytes(bytes, b"hsctatracking")
         16u64 => ascii_eq_ci_bytes(bytes, b"nr_email_referer")
@@ -335,6 +396,20 @@ pub fn inspect_url_query(raw: str) -> Option<qr.core.UrlQueryInfo> {
     })
 }
 
+@inline
+priv fn has_scheme(s: str) -> bool {
+    let b: [u8] = s
+    let n = b.len()
+    if n < 4u64 { return false }
+    let last = n - 2u64
+    let i: u64 = 1u64
+    while i < last {
+        if b[i] == ':' && b[i + 1u64] == '/' && b[i + 2u64] == '/' { return true }
+        i += 1u64
+    }
+    false
+}
+
 /// Trims a user-entered URL and adds `https://` when no scheme is present.
 pub fn clean_url(raw: str) -> str {
     let trimmed = raw.trim()
@@ -453,91 +528,85 @@ pub fn normalize_crypto_amount(raw: str) -> Option<str> {
 
 priv fn push_escaped_wifi_bytes(mut out: std.bytes.Bytes, src: [u8]) {
     let n = src.len()
-    let at: u64 = 0u64
-    while at < n {
-        let hit = std.bytes.find_stop_nibble(src, at, n, WIFI_STOP_LO, WIFI_STOP_HI)
-        if hit > at {
-            out.push_bytes(src[at..hit])
-        }
-        if hit >= n { break }
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b = src[i]
+        if WIFI_STOP[b.to_u64()] == 0u8 { i += 1u64; continue }
+        if i > run_start { out.push_bytes(src[run_start..i]) }
         out.push_byte('\\')
-        out.push_byte(src[hit])
-        at = hit + 1u64
+        out.push_byte(b)
+        i += 1u64
+        run_start = i
     }
+    if n > run_start { out.push_bytes(src[run_start..n]) }
 }
 
 pub fn append_escaped_wifi(mut out: str, value: str) {
     let src: [u8] = value
     let n = src.len()
-    let at: u64 = 0u64
-    while at < n {
-        let hit = std.bytes.find_stop_nibble(src, at, n, WIFI_STOP_LO, WIFI_STOP_HI)
-        if hit > at {
-            out.push(value[at..hit])
-        }
-        if hit >= n { break }
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let b = src[i]
+        if WIFI_STOP[b.to_u64()] == 0u8 { i += 1u64; continue }
+        if i > run_start { out.push(value[run_start..i]) }
         out.push("\\")
-        out.push(value[hit..hit + 1u64])
-        at = hit + 1u64
+        out.push(value[i..i + 1u64])
+        i += 1u64
+        run_start = i
     }
+    if n > run_start { out.push(value[run_start..n]) }
 }
 
 pub fn escape_wifi_value(value: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
-    let src: [u8] = value
-    push_escaped_wifi_bytes(mut out, src)
-    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+    let out = std.text.with_capacity(value.len() + 8u64)
+    append_escaped_wifi(mut out, value)
+    out
 }
 
-priv fn push_escaped_vcard_bytes(mut out: std.bytes.Bytes, src: [u8]) {
+priv fn push_escaped_vcard_str(mut out: str, value: str) {
+    let src: [u8] = value
     let n = src.len()
-    let at: u64 = 0u64
-    while at < n {
-        let hit = std.bytes.find_stop_nibble(src, at, n, VCARD_STOP_LO, VCARD_STOP_HI)
-        if hit > at {
-            out.push_bytes(src[at..hit])
-        }
-        if hit >= n { break }
-        let b = src[hit]
-        match b {
-            '\\' => out.push_bytes(b"\\\\")
-            ';' => out.push_bytes(b"\\;")
-            ',' => out.push_bytes(b"\\,")
-            '\n' => out.push_bytes(b"\\n")
-            '\r' => ()
-            _ => out.push_byte(b)
-        }
-        at = hit + 1u64
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let code = VCARD_ESC[src[i].to_u64()]
+        if code == 0u8 { i += 1u64; continue }
+        if i > run_start { out.push(value[run_start..i]) }
+        if code == 1u8 { out.push("\\\\") }
+        else if code == 2u8 { out.push("\\;") }
+        else if code == 3u8 { out.push("\\,") }
+        else if code == 4u8 { out.push("\\n") }
+        i += 1u64
+        run_start = i
     }
+    if n > run_start { out.push(value[run_start..n]) }
 }
 
 pub fn append_escaped_vcard(mut out: str, value: str) {
     let src: [u8] = value
     let n = src.len()
-    let at: u64 = 0u64
-    while at < n {
-        let hit = std.bytes.find_stop_nibble(src, at, n, VCARD_STOP_LO, VCARD_STOP_HI)
-        if hit > at {
-            out.push(value[at..hit])
-        }
-        if hit >= n { break }
-        match src[hit] {
-            '\\' => out.push("\\\\")
-            ';' => out.push("\\;")
-            ',' => out.push("\\,")
-            '\n' => out.push("\\n")
-            '\r' => ()
-            _ => out.push(value[hit..hit + 1u64])
-        }
-        at = hit + 1u64
+    let i: u64 = 0u64
+    let run_start: u64 = 0u64
+    while i < n {
+        let code = VCARD_ESC[src[i].to_u64()]
+        if code == 0u8 { i += 1u64; continue }
+        if i > run_start { out.push(value[run_start..i]) }
+        if code == 1u8 { out.push("\\\\") }
+        else if code == 2u8 { out.push("\\;") }
+        else if code == 3u8 { out.push("\\,") }
+        else if code == 4u8 { out.push("\\n") }
+        i += 1u64
+        run_start = i
     }
+    if n > run_start { out.push(value[run_start..n]) }
 }
 
 pub fn escape_vcard_value(value: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(value.len() + 8u64)
-    let src: [u8] = value
-    push_escaped_vcard_bytes(mut out, src)
-    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+    let out = std.text.with_capacity(value.len() + 8u64)
+    push_escaped_vcard_str(mut out, value)
+    out
 }
 
 priv fn append_clean_coordinate(mut out: std.bytes.Bytes, coordinate: f64) {
@@ -625,69 +694,60 @@ pub fn Payload.sanitize(p: qr.core.Payload) -> qr.core.SanitizedPayload {
             {
                 return empty_payload()
             }
-            let est = 96u64 + first_name.len() * 2u64 + last_name.len() * 2u64 + phone.len()
-                + email.len() + organization.len() + title.len() + url.len() + note.len()
-            let out = std.bytes.Bytes.with_capacity(est)
-            out.push_bytes(b"BEGIN:VCARD\nVERSION:3.0\n")
+            let est = 192u64 + first_name.len() * 2u64 + last_name.len() * 2u64 + phone.len()
+                + email.len() + organization.len() + title.len() + url.len() * 2u64 + note.len()
+            let out = std.text.with_capacity(est)
+            out.push("BEGIN:VCARD\nVERSION:3.0\n")
             if !first_name.is_empty() || !last_name.is_empty() {
-                let first_b: [u8] = first_name
-                let last_b: [u8] = last_name
-                out.push_bytes(b"FN:")
+                out.push("FN:")
                 if first_name.is_empty() {
-                    push_escaped_vcard_bytes(mut out, last_b)
+                    push_escaped_vcard_str(mut out, last_name)
                 } else {
-                    push_escaped_vcard_bytes(mut out, first_b)
+                    push_escaped_vcard_str(mut out, first_name)
                     if !last_name.is_empty() {
-                        out.push_byte(' ')
-                        push_escaped_vcard_bytes(mut out, last_b)
+                        out.push(" ")
+                        push_escaped_vcard_str(mut out, last_name)
                     }
                 }
-                out.push_bytes(b"\nN:")
-                push_escaped_vcard_bytes(mut out, last_b)
-                out.push_byte(';')
-                push_escaped_vcard_bytes(mut out, first_b)
-                out.push_bytes(b";;;\n")
+                out.push("\nN:")
+                push_escaped_vcard_str(mut out, last_name)
+                out.push(";")
+                push_escaped_vcard_str(mut out, first_name)
+                out.push(";;;\n")
             }
             if !phone.is_empty() {
-                out.push_bytes(b"TEL;TYPE=CELL:")
-                let b: [u8] = phone
-                push_escaped_vcard_bytes(mut out, b)
-                out.push_byte('\n')
+                out.push("TEL;TYPE=CELL:")
+                push_escaped_vcard_str(mut out, phone)
+                out.push("\n")
             }
             if !email.is_empty() {
-                out.push_bytes(b"EMAIL:")
-                let b: [u8] = email
-                push_escaped_vcard_bytes(mut out, b)
-                out.push_byte('\n')
+                out.push("EMAIL:")
+                push_escaped_vcard_str(mut out, email)
+                out.push("\n")
             }
             if !organization.is_empty() {
-                out.push_bytes(b"ORG:")
-                let b: [u8] = organization
-                push_escaped_vcard_bytes(mut out, b)
-                out.push_byte('\n')
+                out.push("ORG:")
+                push_escaped_vcard_str(mut out, organization)
+                out.push("\n")
             }
             if !title.is_empty() {
-                out.push_bytes(b"TITLE:")
-                let b: [u8] = title
-                push_escaped_vcard_bytes(mut out, b)
-                out.push_byte('\n')
+                out.push("TITLE:")
+                push_escaped_vcard_str(mut out, title)
+                out.push("\n")
             }
             if !url.is_empty() {
-                out.push_bytes(b"URL:")
-                if !url.contains("://") { out.push_bytes(b"https://") }
-                let b: [u8] = url
-                push_escaped_vcard_bytes(mut out, b)
-                out.push_byte('\n')
+                out.push("URL:")
+                if !has_scheme(url) { out.push("https://") }
+                push_escaped_vcard_str(mut out, url)
+                out.push("\n")
             }
             if !note.is_empty() {
-                out.push_bytes(b"NOTE:")
-                let b: [u8] = note
-                push_escaped_vcard_bytes(mut out, b)
-                out.push_byte('\n')
+                out.push("NOTE:")
+                push_escaped_vcard_str(mut out, note)
+                out.push("\n")
             }
-            out.push_bytes(b"END:VCARD")
-            let content = std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
-            from_content(move content)
+            out.push("END:VCARD")
+            from_content(move out)
         }
         .Email { to, subject, body } => {
             let to = to.trim()

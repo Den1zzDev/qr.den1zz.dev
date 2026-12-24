@@ -607,7 +607,7 @@ priv fn write_http_head(
         out.push_bytes(b"\r\n")
     }
     if keep_alive { out.push_bytes(b"Connection: keep-alive\r\n") } else { out.push_bytes(b"Connection: close\r\n") }
-    out.push_bytes(b"Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\n\r\n")
+    out.push_bytes(b"Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'\r\n\r\n")
 }
 
 // ---- Non-blocking epoll/kqueue Keep-Alive reactor ----
@@ -923,7 +923,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         .None => 4321u64
     }
     let port = std.num.clamp(port_value, 0u64, 65535u64).to_u16()
-    let dist = std.sys.Env.var("DIST_DIR") ?? "packages/qr-frontend/dist".clone()
+    let dist = std.sys.Env.var("DIST_DIR") ?? "packages/qr-frontend/dist"
     let cache = load_asset_cache(dist)
 
     let listener = std.sys.Net.listen(

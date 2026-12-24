@@ -3,7 +3,8 @@
 /// Optimized Blood implementation:
 /// - GF(2^8 / 0x11D) log/exp lookup tables + zero-shift ring buffer Reed-Solomon
 /// - Direct nibble-shifted byte packing (no intermediate Vec<bool>)
-/// - Period-6 64-bit bitboard mask application and popcount 2x2 / dark-balance scoring
+/// - Period-6 64-bit bitboard mask application and bit-parallel N1/N3 line scoring
+/// - Precomputed finder-free active module bitboards stored on the matrix
 /// - Trailing-zeros transition jumping for row and column run/finder penalties
 namespace qr.core
 
@@ -42,6 +43,12 @@ pub struct QrMatrix {
     pub mask: u8,
     alignment_centers: Vec<u64>,
     is_function: Vec<bool>,
+    active_rows: Vec<u64>,
+}
+
+@inline
+pub fn QrMatrix.active_rows_view(m: qr.core.QrMatrix) -> [u64] {
+    m.active_rows
 }
 
 @inline
@@ -883,18 +890,309 @@ priv fn score_line_u64(raw_word: u64, size: u64) -> i64 {
     score + finder_count(h0, h1, h2, h3, h4, h5, h6) * 40i64
 }
 
-priv fn score_bitboard(rows: [u64], cols: [u64], words: u64, size: u64, last_mask: u64) -> i64 {
-    let _ = last_mask
+
+@derive(Copy)
+priv struct Bits3 {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+@inline
+priv fn b3_shr(x: qr.core.Bits3, k: u64) -> qr.core.Bits3 {
+    if k == 0u64 { return x }
+    let q = k >> 6u64
+    let r = k & 63u64
+    if q == 0u64 {
+        Bits3 {
+            a: (x.a >> r) | (x.b << (64u64 - r)),
+            b: (x.b >> r) | (x.c << (64u64 - r)),
+            c: x.c >> r,
+        }
+    } else if q == 1u64 {
+        Bits3 {
+            a: (x.b >> r) | (x.c << (64u64 - r)),
+            b: x.c >> r,
+            c: 0u64,
+        }
+    } else if q == 2u64 {
+        Bits3 { a: x.c >> r, b: 0u64, c: 0u64 }
+    } else {
+        Bits3 { a: 0u64, b: 0u64, c: 0u64 }
+    }
+}
+
+@inline
+priv fn b3_shl(x: qr.core.Bits3, k: u64) -> qr.core.Bits3 {
+    if k == 0u64 { return x }
+    let q = k >> 6u64
+    let r = k & 63u64
+    if q == 0u64 {
+        Bits3 {
+            a: x.a << r,
+            b: (x.b << r) | (x.a >> (64u64 - r)),
+            c: (x.c << r) | (x.b >> (64u64 - r)),
+        }
+    } else if q == 1u64 {
+        Bits3 {
+            a: 0u64,
+            b: x.a << r,
+            c: (x.b << r) | (x.a >> (64u64 - r)),
+        }
+    } else if q == 2u64 {
+        Bits3 { a: 0u64, b: 0u64, c: x.a << r }
+    } else {
+        Bits3 { a: 0u64, b: 0u64, c: 0u64 }
+    }
+}
+
+@inline
+priv fn b3_and(x: qr.core.Bits3, y: qr.core.Bits3) -> qr.core.Bits3 {
+    Bits3 { a: x.a & y.a, b: x.b & y.b, c: x.c & y.c }
+}
+
+@inline
+priv fn b3_or(x: qr.core.Bits3, y: qr.core.Bits3) -> qr.core.Bits3 {
+    Bits3 { a: x.a | y.a, b: x.b | y.b, c: x.c | y.c }
+}
+
+@inline
+priv fn b3_not(x: qr.core.Bits3) -> qr.core.Bits3 {
+    Bits3 { a: x.a ^ 0xFFFF_FFFF_FFFF_FFFFu64, b: x.b ^ 0xFFFF_FFFF_FFFF_FFFFu64, c: x.c ^ 0xFFFF_FFFF_FFFF_FFFFu64 }
+}
+
+@inline
+priv fn b3_any(x: qr.core.Bits3) -> bool {
+    (x.a | x.b | x.c) != 0u64
+}
+
+@inline
+priv fn b3_popcount(x: qr.core.Bits3) -> i64 {
+    (std.u64.popcount(x.a) + std.u64.popcount(x.b) + std.u64.popcount(x.c)).to_i64()
+}
+
+@inline
+priv fn b3_from_slice(line: [u64], words: u64) -> qr.core.Bits3 {
+    Bits3 {
+        a: line[0u64],
+        b: if words > 1u64 { line[1u64] } else { 0u64 },
+        c: if words > 2u64 { line[2u64] } else { 0u64 },
+    }
+}
+
+/// Run-based N3 finder-pattern penalty (fallback for rare large-scale patterns).
+priv fn finder_penalty_runs(line: [u64], size: u64) -> i64 {
+    let score: i64 = 0i64
+    let sz = size.to_i64()
+    let run_color: u64 = 0u64
+    let run: i64 = 0i64
+    let h0: i64 = 0i64
+    let h1: i64 = 0i64
+    let h2: i64 = 0i64
+    let h3: i64 = 0i64
+    let h4: i64 = 0i64
+    let h5: i64 = 0i64
+    let h6: i64 = 0i64
+    let pos: u64 = 0u64
+    while pos < size {
+        let w_idx = pos >> 6u64
+        let shift = pos & 63u64
+        let rem = size - pos
+        let avail = 64u64 - shift
+        let chunk = if rem < avail { rem } else { avail }
+        let w = line[w_idx] >> shift
+        let flip = if run_color == 0u64 { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFFu64 }
+        let diff = w ^ flip
+        let step = std.u64.trailing_zeros(diff)
+        if step >= chunk {
+            run += chunk.to_i64()
+            pos += chunk
+        } else {
+            run += step.to_i64()
+            pos += step
+            if h0 == 0i64 { run += sz }
+            h6 = h5
+            h5 = h4
+            h4 = h3
+            h3 = h2
+            h2 = h1
+            h1 = h0
+            h0 = run
+            if run_color == 0u64 {
+                score += finder_count(h0, h1, h2, h3, h4, h5, h6) * 40i64
+            }
+            run_color = run_color ^ 1u64
+            run = 0i64
+        }
+    }
+    if run_color == 1u64 {
+        if h0 == 0i64 { run += sz }
+        h6 = h5
+        h5 = h4
+        h4 = h3
+        h3 = h2
+        h2 = h1
+        h1 = h0
+        h0 = run
+        run = 0i64
+    }
+    run += sz
+    if h0 == 0i64 { run += sz }
+    h6 = h5
+    h5 = h4
+    h4 = h3
+    h3 = h2
+    h2 = h1
+    h1 = h0
+    h0 = run
+    score + finder_count(h0, h1, h2, h3, h4, h5, h6) * 40i64
+}
+
+/// Single-word (size <= 64) bit-parallel line penalty: N1 + N3.
+priv fn score_line_1(line: [u64], size: u64) -> i64 {
+    let x = line[0u64]
+    let valid0 = if size >= 64u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << size) - 1u64 }
+    let r1 = x >> 1u64
+    let r2 = x >> 2u64
+    let r3 = x >> 3u64
+    let r4 = x >> 4u64
+    let r5 = x >> 5u64
+    let r6 = x >> 6u64
+    let r7 = x >> 7u64
+    let r8 = x >> 8u64
+    let r9 = x >> 9u64
+    let r10 = x >> 10u64
+    let l1 = x << 1u64
+    let l2 = x << 2u64
+    let l3 = x << 3u64
+    let l4 = x << 4u64
+    let s_d = x & r1 & r2 & r3 & r4
+    let start_d = s_d & (l1 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    let n1 = std.u64.popcount(s_d).to_i64() + std.u64.popcount(start_d).to_i64() * 2i64
+    let y = (x ^ 0xFFFF_FFFF_FFFF_FFFFu64) & valid0
+    let yr1 = y >> 1u64
+    let yr2 = y >> 2u64
+    let yr3 = y >> 3u64
+    let yr4 = y >> 4u64
+    let yl1 = y << 1u64
+    let s_l = y & yr1 & yr2 & yr3 & yr4
+    let start_l = s_l & (yl1 ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+    let n1_total = n1 + std.u64.popcount(s_l).to_i64() + std.u64.popcount(start_l).to_i64() * 2i64
+
+    let s6 = x & r1 & r2 & r3 & r4 & r5
+    let s9 = s6 & r6 & r7 & r8
+    if s9 != 0u64 {
+        return n1_total + finder_penalty_runs(line, size)
+    }
+    let p = x & (r1 ^ 0xFFFF_FFFF_FFFF_FFFFu64) & r2 & r3 & r4 & (r5 ^ 0xFFFF_FFFF_FFFF_FFFFu64) & r6
+    let lad = l1 ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    let rad = r7 ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    let zl = (l1 | l2 | l3 | l4) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    let zr = (r7 | r8 | r9 | r10) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    let finder = (std.u64.popcount(p & zr & lad) + std.u64.popcount(p & zl & rad)).to_i64() * 40i64
+    if s6 != 0u64 {
+        let d2 = x & r1
+        let l2_run = (x | r1) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let p2 = d2 & (l2_run >> 2u64) & (s6 >> 4u64) & (l2_run >> 10u64) & (d2 >> 12u64)
+        let left2 = ((x << 1u64) | (x << 2u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let r14 = x >> 14u64
+        let r15 = x >> 15u64
+        let right2 = (r14 | r15) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let left8 = (x | (x << 1u64) | (x << 2u64) | (x << 3u64) | (x << 4u64) | (x << 5u64) | (x << 6u64) | (x << 7u64) | (x << 8u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let right8 = (r14 | r15 | (x >> 16u64) | (x >> 17u64) | (x >> 18u64) | (x >> 19u64) | (x >> 20u64) | (x >> 21u64)) ^ 0xFFFF_FFFF_FFFF_FFFFu64
+        let qa = p2 & right8 & left2
+        let qb = p2 & left8 & right2
+        return n1_total + finder + (std.u64.popcount(qa) + std.u64.popcount(qb)).to_i64() * 40i64
+    }
+    n1_total + finder
+}
+
+/// Multi-word (size up to 177) bit-parallel line penalty: N1 + N3.
+priv fn score_line_3(line: [u64], words: u64, size: u64, valid: qr.core.Bits3) -> i64 {
+    let x = b3_from_slice(line, words)
+    let r1 = b3_shr(x, 1u64)
+    let r2 = b3_shr(x, 2u64)
+    let r3 = b3_shr(x, 3u64)
+    let r4 = b3_shr(x, 4u64)
+    let r5 = b3_shr(x, 5u64)
+    let r6 = b3_shr(x, 6u64)
+    let r7 = b3_shr(x, 7u64)
+    let r8 = b3_shr(x, 8u64)
+    let r9 = b3_shr(x, 9u64)
+    let r10 = b3_shr(x, 10u64)
+    let l1 = b3_shl(x, 1u64)
+    let l2 = b3_shl(x, 2u64)
+    let l3 = b3_shl(x, 3u64)
+    let l4 = b3_shl(x, 4u64)
+    let s_d = b3_and(b3_and(b3_and(x, r1), b3_and(r2, r3)), r4)
+    let start_d = b3_and(s_d, b3_not(l1))
+    let n1 = b3_popcount(s_d) + b3_popcount(start_d) * 2i64
+    let y = b3_and(b3_not(x), valid)
+    let yr1 = b3_shr(y, 1u64)
+    let yr2 = b3_shr(y, 2u64)
+    let yr3 = b3_shr(y, 3u64)
+    let yr4 = b3_shr(y, 4u64)
+    let yl1 = b3_shl(y, 1u64)
+    let s_l = b3_and(b3_and(b3_and(y, yr1), b3_and(yr2, yr3)), yr4)
+    let start_l = b3_and(s_l, b3_not(yl1))
+    let n1_total = n1 + b3_popcount(s_l) + b3_popcount(start_l) * 2i64
+
+    let s6 = b3_and(b3_and(b3_and(x, r1), b3_and(r2, r3)), b3_and(r4, r5))
+    let s9 = b3_and(b3_and(s6, r6), b3_and(r7, r8))
+    if b3_any(s9) {
+        return n1_total + finder_penalty_runs(line, size)
+    }
+    let p = b3_and(
+        b3_and(b3_and(x, b3_not(r1)), b3_and(r2, r3)),
+        b3_and(b3_and(r4, b3_not(r5)), r6),
+    )
+    let lad = b3_not(l1)
+    let rad = b3_not(r7)
+    let zl = b3_not(b3_or(b3_or(l1, l2), b3_or(l3, l4)))
+    let zr = b3_not(b3_or(b3_or(r7, r8), b3_or(r9, r10)))
+    let finder = (b3_popcount(b3_and(b3_and(p, zr), lad)) + b3_popcount(b3_and(b3_and(p, zl), rad))) * 40i64
+    if b3_any(s6) {
+        let d2 = b3_and(x, r1)
+        let l2_run = b3_not(b3_or(x, r1))
+        let p2 = b3_and(
+            b3_and(b3_and(d2, b3_shr(l2_run, 2u64)), b3_shr(s6, 4u64)),
+            b3_and(b3_shr(l2_run, 10u64), b3_shr(d2, 12u64)),
+        )
+        let left2 = b3_not(b3_or(l1, l2))
+        let r14 = b3_shr(x, 14u64)
+        let r15 = b3_shr(x, 15u64)
+        let right2 = b3_not(b3_or(r14, r15))
+        let left8_or = b3_or(
+            b3_or(b3_or(b3_or(l1, l2), b3_or(l3, l4)), b3_or(b3_shl(x, 5u64), b3_shl(x, 6u64))),
+            b3_or(b3_shl(x, 7u64), b3_shl(x, 8u64)),
+        )
+        let left8 = b3_not(left8_or)
+        let right8_or = b3_or(
+            b3_or(
+                b3_or(b3_or(r14, r15), b3_or(b3_shr(x, 16u64), b3_shr(x, 17u64))),
+                b3_or(b3_shr(x, 18u64), b3_shr(x, 19u64)),
+            ),
+            b3_or(b3_shr(x, 20u64), b3_shr(x, 21u64)),
+        )
+        let right8 = b3_not(right8_or)
+        let qa = b3_and(b3_and(p2, right8), left2)
+        let qb = b3_and(b3_and(p2, left8), right2)
+        return n1_total + finder + (b3_popcount(qa) + b3_popcount(qb)) * 40i64
+    }
+    n1_total + finder
+}
+
+priv fn score_bitboard(rows: [u64], cols: [u64], words: u64, size: u64, valid: qr.core.Bits3) -> i64 {
     if words == 1u64 {
         let result: i64 = 0i64
         let dark: i64 = 0i64
         for y in 0..size {
             let rw = rows[y]
-            result += score_line_u64(rw, size)
+            result += score_line_1(rows[y..y + 1u64], size)
             dark += std.u64.popcount(rw).to_i64()
         }
         for x in 0..size {
-            result += score_line_u64(cols[x], size)
+            result += score_line_1(cols[x..x + 1u64], size)
         }
         let pairs_mask = (1u64 << (size - 1u64)) - 1u64
         let prev = rows[0u64]
@@ -918,14 +1216,14 @@ priv fn score_bitboard(rows: [u64], cols: [u64], words: u64, size: u64, last_mas
     for y in 0..size {
         let base = y * words
         let row_slice = rows[base..base + words]
-        result += score_line_bb(row_slice, size)
+        result += score_line_3(row_slice, words, size, valid)
         for w in 0..words {
             dark += std.u64.popcount(row_slice[w]).to_i64()
         }
     }
     for x in 0..size {
         let base = x * words
-        result += score_line_bb(cols[base..base + words], size)
+        result += score_line_3(cols[base..base + words], words, size, valid)
     }
     // 2x2 uniform blocks using bitwise ops + popcount.
     let pairs_last = size - 1u64 - ((words - 1u64) * 64u64)
@@ -961,11 +1259,14 @@ priv fn score_bitboard(rows: [u64], cols: [u64], words: u64, size: u64, last_mas
     result + k * 10i64
 }
 
-priv fn select_best_mask_bb(m: qr.core.QrMatrix) -> u8 {
+priv fn select_best_mask_bb(m: qr.core.QrMatrix) -> (u8, Vec<u64>) {
     let size = m.size
     let words = (size + 63u64) >> 6u64
-    let last_bits = size - ((words - 1u64) * 64u64)
-    let last_mask = if last_bits >= 64u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << last_bits) - 1u64 }
+    let valid = Bits3 {
+        a: if size >= 64u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << size) - 1u64 },
+        b: if size <= 64u64 { 0u64 } else if size >= 128u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << (size - 64u64)) - 1u64 },
+        c: if size <= 128u64 { 0u64 } else if size >= 192u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { (1u64 << (size - 128u64)) - 1u64 },
+    }
 
     let total_words = size * words
     let base_rows = std.Vec.filled<u64>(total_words, 0u64)
@@ -1033,13 +1334,61 @@ priv fn select_best_mask_bb(m: qr.core.QrMatrix) -> u8 {
         }
         set_bit_bb(mut t_cols, words, size - 8u64, 8u64, true)
 
-        let penalty = score_bitboard(trial_rows.view_of(), trial_cols.view_of(), words, size, last_mask)
+        let penalty = score_bitboard(trial_rows.view_of(), trial_cols.view_of(), words, size, valid)
         if penalty < min_penalty {
             min_penalty = penalty
             best_mask = mask
         }
     }
-    best_mask
+    // Reconstruct the selected mask rows, then pack finder-free body rows with
+    // one zero module border for the SVG renderer.
+    let m_base = best_mask.to_u64() * 18u64
+    let phase: u64 = 0u64
+    for y in 0..size {
+        let base = y * words
+        let pbase = m_base + phase * 3u64
+        for w in 0..words {
+            let idx = base + w
+            trial_rows[idx] = base_rows[idx] ^ (MASK_PAT_R[pbase + w] & data_rows[idx])
+        }
+        phase += 1u64
+        if phase == 6u64 { phase = 0u64 }
+    }
+    let t_rows = trial_rows.view_of_mut()
+    write_format_bits_bb(mut t_rows, words, size, m.ec_level, best_mask)
+    let active = std.Vec.filled<u64>((size + 2u64) * 3u64, 0u64)
+    let far = size.saturating_sub(FINDER_SIZE)
+    let all = 0xFFFF_FFFF_FFFF_FFFFu64
+    let left_keep0 = all ^ 0x7Fu64
+    let rk0: u64 = all
+    let rk1: u64 = all
+    let rk2: u64 = all
+    for k in 0..7u64 {
+        let x = far + k
+        if x < 64u64 {
+            rk0 = rk0 & (all ^ (1u64 << x))
+        } else if x < 128u64 {
+            rk1 = rk1 & (all ^ (1u64 << (x - 64u64)))
+        } else {
+            rk2 = rk2 & (all ^ (1u64 << (x - 128u64)))
+        }
+    }
+    for y in 0..size {
+        let base = y * words
+        let w0: u64 = trial_rows[base]
+        let w1: u64 = if words > 1u64 { trial_rows[base + 1u64] } else { 0u64 }
+        let w2: u64 = if words > 2u64 { trial_rows[base + 2u64] } else { 0u64 }
+        let in_top = y < FINDER_SIZE
+        let in_bot = y >= far
+        let c0 = if in_top { w0 & left_keep0 & rk0 } else if in_bot { w0 & left_keep0 } else { w0 }
+        let c1 = if in_top { w1 & rk1 } else { w1 }
+        let c2 = if in_top { w2 & rk2 } else { w2 }
+        let off = (y + 1u64) * 3u64
+        active[off] = c0
+        active[off + 1u64] = c1
+        active[off + 2u64] = c2
+    }
+    (best_mask, active)
 }
 
 /// Returns the function-module bitmap for a version (true = structural module).
@@ -1053,6 +1402,7 @@ pub fn function_mask(version: u64) -> Vec<bool> {
         mask: 0u8,
         alignment_centers: [],
         is_function: std.Vec.filled<bool>(size * size, false),
+        active_rows: [],
     }
     draw_function_patterns(mut m)
     m.is_function
@@ -1069,13 +1419,16 @@ priv fn encode_codewords(ver: u64, ecl: qr.core.EccLevel, data: [u8]) -> qr.core
         mask: 0u8,
         alignment_centers: [],
         is_function: std.Vec.filled<bool>(n, false),
+        active_rows: [],
     }
     draw_function_patterns(mut m)
     let all = add_ecc_and_interleave(ver, ecl, data)
     draw_codewords(mut m, all.view_of())
 
-    let best_mask = select_best_mask_bb(m)
+    let mask_rows = select_best_mask_bb(m)
+    let best_mask = mask_rows.0
     m.mask = best_mask
+    m.active_rows = mask_rows.1
     apply_mask(mut m, best_mask)
     draw_format_bits(mut m, best_mask)
     m

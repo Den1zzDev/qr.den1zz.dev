@@ -15,3 +15,9 @@ test "invalid colours are treated as black" {
     assert qr.core.relative_luminance("#fff") == 0.0
     assert qr.core.relative_luminance("000000") == qr.core.relative_luminance("#000000")
 }
+
+test "invalid six-digit hex values return zero luminance" {
+    assert qr.core.relative_luminance("#GGGGGG") == 0.0
+    assert qr.core.relative_luminance("#12345z") == 0.0
+    assert qr.core.contrast_ratio("#GGGGGG", "#FFFFFF") > 20.5
+}

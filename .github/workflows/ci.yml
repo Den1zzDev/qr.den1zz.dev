@@ -18,9 +18,9 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Blood 0.0.19
+      - name: Install Blood 0.0.21
         run: |
-          version="0.0.19"
+          version="0.0.21"
           archive="blood-${version}-linux-x86_64.tar.gz"
           base="https://github.com/anomalyco/blood/releases/download/v${version}"
           tmp="$(mktemp -d)"

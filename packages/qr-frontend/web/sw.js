@@ -1,4 +1,4 @@
-const CACHE_NAME = 'qr-den1zz-blood-v1';
+const CACHE_NAME = 'qr-den1zz-blood-v2';
 
 self.addEventListener('install', () => {
   self.skipWaiting();

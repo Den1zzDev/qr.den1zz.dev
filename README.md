@@ -51,9 +51,32 @@ The site is a single page. One centred column, 45rem at its widest, stacks the p
 
 The browser runs the QR engine from `packages/qr-frontend/frontend.blood`, compiled to WebAssembly and called from `packages/qr-frontend/web/app.js`. The engine handles sanitising, matrix encoding, styling, contrast checks, and SVG generation. The surrounding HTML, CSS, and JavaScript own the controls, accessibility, service worker, logo loading, and clipboard and canvas download flows.
 
+`qr-core` keeps the hot paths lean: a bit-parallel mask scorer picks the QR mask, the SVG renderer emits compact 2-decimal path data with reused relative eye geometry, and `export_matrix_png` writes two-colour QR PNGs as 1-bit indexed images (a few kilobytes instead of a megabyte of RGBA). The verifier uses a fast two-colour scan before falling back to general RGBA-to-luma conversion.
+
+## Benchmarks
+
+Native `qr-core` comparison on the same `x86_64` Linux machine (median ns per iteration; lower is better). The Rust column is the pre-Blood implementation at commit `d27939b`, built with its shipped workspace release profile (`opt-level = "z"`, fat LTO). The Blood column is this tree on Blood 0.0.21, from `blood bench packages/qr-core/qr_bench.blood` in native release mode.
+
+| Benchmark | Rust version | Blood version | Speedup |
+|---|---:|---:|---:|
+| `contrast_ratio` | 92.6 ns | 4.9 ns | 18.9× |
+| `encode_v2` | 304.9 µs | 6.7 µs | 45.7× |
+| `encode_v16` | 2.53 ms | 61.7 µs | 41.0× |
+| `encode_v30` | 9.02 ms | 164.4 µs | 54.8× |
+| `render_svg_classy_v2` | 185.6 µs | 2.13 µs | 87.1× |
+| `render_svg_classy_v16` | 2.44 ms | 15.0 µs | 162.4× |
+| `render_svg_square_v16` | 829.5 µs | 10.4 µs | 79.6× |
+| `inspect_url` | 2.33 µs | 71.7 ns | 32.5× |
+| `sanitize_vcard` | 711.9 ns | 110.6 ns | 6.4× |
+| `rasterize_512` | 48.4 µs | 14.7 µs | 3.3× |
+| `export_png_512` | 2.02 ms | 17.2 µs | 117.7× |
+| `verify_rgba_512` | 9.33 ms | 37.8 µs | 247.2× |
+
+The Rust version used the `qrcode`, `image`, and `rqrr` crates for the same operations. Blood uses its own bit-parallel encoder, bitboard SVG emitter, indexed 1-bit PNG export, and two-colour verifier.
+
 ## Prerequisites
 
-- Blood 0.0.19. `packages/qr-frontend/build.sh` downloads the release build to `~/.local/blood` automatically when `blood` is not on `PATH`; set `BLOOD` to use a specific binary.
+- Blood 0.0.21. `packages/qr-frontend/build.sh` downloads the release build to `~/.local/blood` automatically when `blood` is not on `PATH`; set `BLOOD` to use a specific binary.
 - Clang 16 or newer for local WebAssembly builds. Set `BLOOD_CC` to use a different compiler. When Clang is unavailable, `build.sh` reuses the committed `packages/qr-frontend/dist/app.wasm` and still builds the static shell.
 - Python 3 for the CSS minify-and-inline step.
 - Bun, or Node.js 20 or newer with `npx`, to minify the JavaScript assets.
@@ -102,7 +125,7 @@ blood test
 ./packages/qr-frontend/build.sh
 ```
 
-`blood test` runs 39 workspace tests: 35 in `qr-core` (URL sanitising, payload escaping, amount normalisation, contrast maths, SVG output, PNG metadata, matrix reference vectors, and scan verification) and 4 in `qr-server` (API, PNG export, verification, and malformed input). The build step regenerates the static bundle and verifies the output in CI.
+`blood test` runs 42 workspace tests: 38 in `qr-core` (URL sanitising, payload escaping, amount normalisation, contrast maths, SVG output, PNG metadata, matrix reference vectors, and scan verification) and 4 in `qr-server` (API, PNG export, verification, and malformed input). The build step regenerates the static bundle and verifies the output in CI.
 
 The benchmark harness lives in `packages/qr-core/qr_bench.blood`; run it with `blood bench packages/qr-core/qr_bench.blood`.
 

@@ -19,7 +19,7 @@ The frontend is split into two layers:
 
 ## Prerequisites
 
-- Blood 0.0.19. `build.sh` downloads the release build to `~/.local/blood` if `blood` is missing from `PATH`; set `BLOOD` to use another binary. For direct `blood` commands, put that directory on `PATH` or call `~/.local/blood/blood`.
+- Blood 0.0.21. `build.sh` downloads the release build to `~/.local/blood` if `blood` is missing from `PATH`; set `BLOOD` to use another binary. For direct `blood` commands, put that directory on `PATH` or call `~/.local/blood/blood`.
 - Clang 16 or newer for local WebAssembly builds. Set `BLOOD_CC` to use a different compiler. Without Clang, `build.sh` reuses the committed `app.wasm`.
 - Python 3 for the CSS minify-and-inline step.
 - Bun, or Node.js 20 or newer with `npx`, for JavaScript minification. `build.sh` uses Bun when present and falls back to `npx --yes esbuild`.
@@ -60,9 +60,9 @@ blood test
 ./packages/qr-frontend/build.sh
 ```
 
-CI installs Blood 0.0.19, runs `blood pkg fetch`, `blood check`, and `blood test`, builds the static site with `build.sh`, and verifies that `index.html`, `app.js`, `app.wasm`, and `sw.js` were produced with the stylesheet inlined and no standalone `style.css` left behind.
+CI installs Blood 0.0.21, runs `blood pkg fetch`, `blood check`, and `blood test`, builds the static site with `build.sh`, and verifies that `index.html`, `app.js`, `app.wasm`, and `sw.js` were produced with the stylesheet inlined and no standalone `style.css` left behind.
 
-`blood test` runs 39 workspace tests: 35 in `qr-core` and 4 in `qr-server`. Core tests cover URL sanitising, payload escaping, amount normalisation, contrast maths, SVG output, PNG metadata, matrix reference vectors, and scan verification; server tests cover the vector and verify APIs, PNG decode/verification, and malformed input.
+`blood test` runs 42 workspace tests: 38 in `qr-core` and 4 in `qr-server`. Core tests cover URL sanitising, payload escaping, amount normalisation, contrast maths, SVG output, PNG metadata, matrix reference vectors, and scan verification; server tests cover the vector and verify APIs, PNG decode/verification, and malformed input.
 
 The benchmark harness lives in `packages/qr-core/qr_bench.blood`:
 

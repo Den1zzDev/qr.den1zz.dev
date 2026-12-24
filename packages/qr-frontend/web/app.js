@@ -75,6 +75,7 @@ let dockVisible = false;
 let menuOpen = false;
 let hoverIndex = null;
 let scanScheduled = false;
+let lastSvg = '';
 
 const checkedValue = (name, fallback) => {
   const input = document.querySelector(`input[name="${name}"]:checked`);
@@ -82,33 +83,8 @@ const checkedValue = (name, fallback) => {
 };
 
 function collectRequest() {
-  return {
+  const request = {
     tab: activeTab,
-    url: $('url').value,
-    text: $('text').value,
-    wifi_ssid: $('wifi-ssid').value,
-    wifi_password: $('wifi-password').value,
-    wifi_auth: checkedValue('wifi-auth', 'wpa'),
-    wifi_hidden: $('wifi-hidden').checked,
-    vcard_first: $('vcard-first').value,
-    vcard_last: $('vcard-last').value,
-    vcard_phone: $('vcard-phone').value,
-    vcard_email: $('vcard-email').value,
-    vcard_org: $('vcard-org').value,
-    vcard_title: $('vcard-title').value,
-    vcard_url: $('vcard-url').value,
-    vcard_note: $('vcard-note').value,
-    email_to: $('email-to').value,
-    email_subject: $('email-subject').value,
-    email_body: $('email-body').value,
-    phone_number: $('phone-number').value,
-    geo_lat: $('geo-lat').value,
-    geo_lon: $('geo-lon').value,
-    geo_query: $('geo-query').value,
-    crypto_currency: checkedValue('crypto-currency', 'bitcoin'),
-    crypto_address: $('crypto-address').value,
-    crypto_amount: $('crypto-amount').value,
-    crypto_message: $('crypto-note').value,
     module_shape: checkedValue('module-shape', 'classy'),
     eye_frame_shape: checkedValue('eye-frame-shape', 'rounded'),
     eye_dot_shape: checkedValue('eye-dot-shape', 'circle'),
@@ -119,6 +95,50 @@ function collectRequest() {
     transparent: $('background-transparent').checked,
     logo_data_url: logoDataUrl,
   };
+  switch (activeTab) {
+    case 'text':
+      request.text = $('text').value;
+      break;
+    case 'wifi':
+      request.wifi_ssid = $('wifi-ssid').value;
+      request.wifi_password = $('wifi-password').value;
+      request.wifi_auth = checkedValue('wifi-auth', 'wpa');
+      request.wifi_hidden = $('wifi-hidden').checked;
+      break;
+    case 'vcard':
+      request.vcard_first = $('vcard-first').value;
+      request.vcard_last = $('vcard-last').value;
+      request.vcard_phone = $('vcard-phone').value;
+      request.vcard_email = $('vcard-email').value;
+      request.vcard_org = $('vcard-org').value;
+      request.vcard_title = $('vcard-title').value;
+      request.vcard_url = $('vcard-url').value;
+      request.vcard_note = $('vcard-note').value;
+      break;
+    case 'email':
+      request.email_to = $('email-to').value;
+      request.email_subject = $('email-subject').value;
+      request.email_body = $('email-body').value;
+      break;
+    case 'phone':
+      request.phone_number = $('phone-number').value;
+      break;
+    case 'geo':
+      request.geo_lat = $('geo-lat').value;
+      request.geo_lon = $('geo-lon').value;
+      request.geo_query = $('geo-query').value;
+      break;
+    case 'crypto':
+      request.crypto_currency = checkedValue('crypto-currency', 'bitcoin');
+      request.crypto_address = $('crypto-address').value;
+      request.crypto_amount = $('crypto-amount').value;
+      request.crypto_message = $('crypto-note').value;
+      break;
+    default:
+      request.url = $('url').value;
+      break;
+  }
+  return request;
 }
 
 function scheduleRender() {
@@ -193,8 +213,15 @@ function renderNow() {
 }
 
 function summarize(content) {
-  const chars = Array.from(content);
-  return chars.length > 60 ? `${chars.slice(0, 60).join('')}…` : chars.join('');
+  if (content.length <= 60) return content;
+  let out = '';
+  let count = 0;
+  for (const ch of content) {
+    if (count === 60) return `${out}…`;
+    out += ch;
+    count += 1;
+  }
+  return out;
 }
 
 function printSize(pixels) {
@@ -254,6 +281,9 @@ function updateUI(r) {
 function setRatioBadge(id, value, label) {
   const el = $(id);
   const pass = value >= 3;
+  const key = `${pass ? 1 : 0}:${value.toFixed(1)}:${label}`;
+  if (el.dataset.ratioKey === key) return;
+  el.dataset.ratioKey = key;
   el.className = `ratio ${pass ? 'ratio--pass' : 'ratio--fail'}`;
   const desc = `${label} contrast ${value.toFixed(1)} to 1, ${pass ? 'meets' : 'below'} the 3 to 1 minimum`;
   el.setAttribute('role', 'img');
@@ -280,7 +310,9 @@ function updatePaletteFromResponse(r) {
 
 function setStatusRatio(id, value, label, prefix) {
   const el = $(id);
-  el.textContent = `${prefix}:${value.toFixed(1)}:1`;
+  const text = `${prefix}:${value.toFixed(1)}:1`;
+  if (el.textContent === text) return;
+  el.textContent = text;
   el.setAttribute('role', 'img');
   el.setAttribute('aria-label', `${label} contrast ${value.toFixed(1)} to 1`);
   el.title = `${label} contrast`;
@@ -327,7 +359,10 @@ function updatePreview(r) {
   const stage = $('qr-stage');
   stage.classList.toggle('qr-stage--transparent', transparent);
   stage.setAttribute('aria-label', `QR code encoding ${summarize(r.content)}`);
-  $('qr-canvas').innerHTML = r.svg;
+  if (r.svg !== lastSvg) {
+    lastSvg = r.svg;
+    $('qr-canvas').innerHTML = r.svg;
+  }
 
   if (!scanScheduled) {
     scanScheduled = true;
@@ -375,8 +410,8 @@ function updateDock(r) {
     btn.setAttribute('aria-label', `Download PNG at ${resolution} pixels`);
     if (dockVisible) {
       dockQr.hidden = false;
-      dockQr.innerHTML = r.svg;
-    } else {
+      if (dockQr.innerHTML !== r.svg) dockQr.innerHTML = r.svg;
+    } else if (!dockQr.hidden) {
       dockQr.hidden = true;
       dockQr.innerHTML = '';
     }
@@ -835,6 +870,7 @@ function wireWorkbench() {
     const showing = input.type === 'text';
     input.type = showing ? 'password' : 'text';
     button.textContent = showing ? 'Show' : 'Hide';
+    button.setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
     button.setAttribute('aria-pressed', String(!showing));
   });
 

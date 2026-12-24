@@ -17,7 +17,7 @@ if command -v "$cc_bin" >/dev/null 2>&1; then
     elif [ -x "$HOME/.local/blood/blood" ]; then
       blood="$HOME/.local/blood/blood"
     else
-      ver="0.0.19"
+      ver="0.0.21"
       platform="$(uname -sm)"
       case "$platform" in
         "Darwin arm64") host="macos-arm64" ;;

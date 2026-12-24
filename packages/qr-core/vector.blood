@@ -1,11 +1,11 @@
 /// SVG rendering of QR matrices.
 ///
 /// Optimized Blood implementation:
-/// - Writes the entire SVG document into a single pre-sized std.bytes.Bytes buffer
-/// - Zero-copy transfer to owned str via Bytes.into_str
-/// - Fixed-point 2-decimal formatter (no temporary strings per coordinate)
-/// - Pre-formatted shape arc/edge fragments outside module loops
-/// - Padded flat active-module grid for branchless neighbor lookups
+/// - Writes into a single pre-sized growable Writer with SIMD fast appends
+/// - Zero-copy transfer to owned str
+/// - Fixed-point 2-decimal / trimmed formatter (no temporary strings per coordinate)
+/// - Bitboard row classification with reusable per-shape suffix fragments
+/// - Compact relative eye geometry reused for all three finder corners
 namespace qr.core
 
 @derive(Eq, Copy)
@@ -70,18 +70,175 @@ const DIGIT_PAIRS: [u8; 200] = [
     '9', '0', '9', '1', '9', '2', '9', '3', '9', '4', '9', '5', '9', '6', '9', '7', '9', '8', '9', '9',
 ]
 
+priv struct Writer {
+    data: Vec<u8>,
+    at: u64,
+}
+
+priv fn Writer.new(cap: u64) -> qr.core.Writer {
+    Writer { data: std.Vec.filled<u8>(cap + 16u64, 0u8), at: 0u64 }
+}
+
+priv fn Writer.grow(mut w: qr.core.Writer, need: u64) {
+    let mut_cap = w.data.len() * 2u64
+    let want = w.at + need
+    while mut_cap < want { mut_cap = mut_cap * 2u64 }
+    let nd = std.Vec.filled<u8>(mut_cap, 0u8)
+    if w.at > 0u64 {
+        std.buf.copy_from_slice(mut nd.items, 0u64, w.data.view_of(), 0u64, w.at)
+    }
+    w.data = nd
+}
+
+@inline(always)
+priv fn Writer.ensure(mut w: qr.core.Writer, spare: u64) {
+    if w.at + spare > w.data.len() { Writer.grow(mut w, spare) }
+}
+
+@inline(always)
+priv fn Writer.push_byte(mut w: qr.core.Writer, x: u8) {
+    let a = w.at
+    std.buf.set(mut w.data.items, a, x)
+    w.at = a + 1u64
+}
+
+@inline(always)
+priv fn Writer.push_bytes(mut w: qr.core.Writer, xs: [u8]) {
+    let n = xs.len()
+    if n == 0u64 { return }
+    let base = w.at
+    if n >= 32u64 {
+        let dst = std.buf.slice_mut(mut w.data.items, base, base + n)
+        let i: u64 = 0u64
+        while i + 32u64 <= n {
+            let v = std.simd.u8x32.load_slice(xs, i)
+            std.simd.u8x32.store(v, mut dst, i)
+            i += 32u64
+        }
+        if i < n {
+            let off = n - 32u64
+            let v = std.simd.u8x32.load_slice(xs, off)
+            std.simd.u8x32.store(v, mut dst, off)
+        }
+    } else if n >= 16u64 {
+        let dst = std.buf.slice_mut(mut w.data.items, base, base + n)
+        let v0 = std.simd.u8x16.load_slice(xs, 0u64)
+        let off = n - 16u64
+        let v1 = std.simd.u8x16.load_slice(xs, off)
+        std.simd.u8x16.store(v0, mut dst, 0u64)
+        std.simd.u8x16.store(v1, mut dst, off)
+    } else if n >= 8u64 {
+        let i: u64 = 0u64
+        while i + 8u64 <= n {
+            let v = std.bytes.load_u64_le(xs, i)
+            std.bytes.store_u64_le(mut w.data.items, base + i, v)
+            i += 8u64
+        }
+        if i < n {
+            let off = n - 8u64
+            let v = std.bytes.load_u64_le(xs, off)
+            std.bytes.store_u64_le(mut w.data.items, base + off, v)
+        }
+    } else if n >= 4u64 {
+        let v0 = std.bytes.load_u32_le(xs, 0u64)
+        let off = n - 4u64
+        let v1 = std.bytes.load_u32_le(xs, off)
+        std.bytes.store_u32_le(mut w.data.items, base, v0)
+        std.bytes.store_u32_le(mut w.data.items, base + off, v1)
+    } else if n >= 2u64 {
+        let v0 = std.bytes.load_u16_le(xs, 0u64)
+        let off = n - 2u64
+        let v1 = std.bytes.load_u16_le(xs, off)
+        std.bytes.store_u16_le(mut w.data.items, base, v0)
+        std.bytes.store_u16_le(mut w.data.items, base + off, v1)
+    } else {
+        std.buf.set(mut w.data.items, base, xs[0u64])
+    }
+    w.at = base + n
+}
+
+@inline(always)
+priv fn Writer.push_str(mut w: qr.core.Writer, s: str) {
+    let xs: [u8] = s
+    w.push_bytes(xs)
+}
+
+@inline(always)
+priv fn Writer.push_u64(mut w: qr.core.Writer, x: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_u64(x)
+    w.push_bytes(tmp.view_of())
+}
+
+@inline(always)
+priv fn Writer.len(w: qr.core.Writer) -> u64 { w.at }
+
+@inline(always)
+priv fn Writer.byte(w: qr.core.Writer, i: u64) -> u8 { std.buf.get(w.data.items, i) }
+
+@inline(always)
+priv fn Writer.truncate(mut w: qr.core.Writer, len: u64) { w.at = len }
+
 @inline
-priv fn push_cents(mut out: std.bytes.Bytes, cents: u64) {
+priv fn Writer.clear(mut w: qr.core.Writer) { w.at = 0u64 }
+
+@inline
+priv fn Writer.view(w: qr.core.Writer) -> [u8] {
+    let _ = w.data
+    std.buf.slice(w.data.items, 0u64, w.at)
+}
+
+priv fn Writer.into_vec(move w: qr.core.Writer) -> Vec<u8> {
+    let v = w.data
+    std.Vec.truncate(mut v, w.at)
+    v
+}
+
+priv fn Writer.into_str(move w: qr.core.Writer) -> str fails { std.Malformed } {
+    let v = Writer.into_vec(move w)
+    std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move v))?
+}
+
+@inline
+priv fn push_digits_fast(mut out: qr.core.Writer, x: u64) {
+    if x < 10u64 {
+        out.push_byte(DIGIT_PAIRS[x * 2u64 + 1u64])
+    } else if x < 100u64 {
+        let idx = x * 2u64
+        out.push_byte(DIGIT_PAIRS[idx])
+        out.push_byte(DIGIT_PAIRS[idx + 1u64])
+    } else if x < 1000u64 {
+        let h = x / 100u64
+        let rem = (x - h * 100u64) * 2u64
+        out.push_byte(DIGIT_PAIRS[h * 2u64 + 1u64])
+        out.push_byte(DIGIT_PAIRS[rem])
+        out.push_byte(DIGIT_PAIRS[rem + 1u64])
+    } else if x < 10000u64 {
+        let th = x / 1000u64
+        let rem0 = x - th * 1000u64
+        let h = rem0 / 100u64
+        let rem = (rem0 - h * 100u64) * 2u64
+        out.push_byte(DIGIT_PAIRS[th * 2u64 + 1u64])
+        out.push_byte(DIGIT_PAIRS[h * 2u64 + 1u64])
+        out.push_byte(DIGIT_PAIRS[rem])
+        out.push_byte(DIGIT_PAIRS[rem + 1u64])
+    } else {
+        out.push_u64(x)
+    }
+}
+
+@inline
+priv fn push_cents(mut out: qr.core.Writer, cents: u64) {
     let whole = cents / 100u64
     let frac = (cents - whole * 100u64) * 2u64
-    out.push_u64(whole)
+    push_digits_fast(mut out, whole)
     out.push_byte('.')
     out.push_byte(DIGIT_PAIRS[frac])
     out.push_byte(DIGIT_PAIRS[frac + 1u64])
 }
 
 @inline
-priv fn push_f2(mut out: std.bytes.Bytes, value: f64) {
+priv fn push_f2(mut out: qr.core.Writer, value: f64) {
     if std.f64.is_finite(value) && std.f64.abs(value) < 1_000_000_000_000.0 {
         let neg = value < 0.0
         let abs_v = if neg { -value } else { value }
@@ -94,26 +251,245 @@ priv fn push_f2(mut out: std.bytes.Bytes, value: f64) {
     }
 }
 
+@inline
+priv fn push_cents_trim(mut out: qr.core.Writer, cents: u64) {
+    let whole = cents / 100u64
+    let frac = cents - whole * 100u64
+    push_digits_fast(mut out, whole)
+    if frac != 0u64 {
+        out.push_byte('.')
+        if frac % 10u64 == 0u64 {
+            out.push_byte('0' + (frac / 10u64).to_u8())
+        } else {
+            let idx = frac * 2u64
+            out.push_byte(DIGIT_PAIRS[idx])
+            out.push_byte(DIGIT_PAIRS[idx + 1u64])
+        }
+    }
+}
+
+@inline
+priv fn push_f2_trim(mut out: qr.core.Writer, value: f64) {
+    if std.f64.is_finite(value) && std.f64.abs(value) < 1_000_000_000_000.0 {
+        let neg = value < 0.0
+        let abs_v = if neg { -value } else { value }
+        let cents = (abs_v * 100.0 + 0.5).to_u64()
+        if neg { out.push_byte('-') }
+        push_cents_trim(mut out, cents)
+    } else {
+        let s = std.text.fmt_f64_fixed(value, 2u64)
+        out.push_str(s)
+    }
+}
+
+@inline
+priv fn cents_fast(value: f64) -> u64 { (value * 100.0 + 0.5).to_u64() }
+
+@inline
+priv fn cents_pos(value: f64) -> u64 {
+    if std.f64.is_finite(value) && std.f64.abs(value) < 1_000_000_000_000.0 {
+        (std.f64.abs(value) * 100.0 + 0.5).to_u64()
+    } else {
+        0u64
+    }
+}
+
 priv fn fmt_f2(value: f64) -> str {
-    let b = std.bytes.Bytes.with_capacity(24u64)
+    let b = Writer.new(24u64)
     push_f2(mut b, value)
-    std.bytes.Bytes.into_str(move b) catch { std.Malformed { .. } => "0.00" }
+    Writer.into_str(move b) catch { std.Malformed { .. } => "0.00" }
 }
 
-priv fn format_coord_table(padding: f64, scale: f64, count: u64) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(count)
-    for i in 0..count {
-        out.push(fmt_f2(padding + i.to_f64() * scale))
-    }
-    out
+struct F2Table {
+    data: Vec<u8>,
+    offs: Vec<u64>,
 }
 
-priv fn format_width_table(scale: f64, count: u64) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(count + 1u64)
-    for i in 0..=count {
-        out.push(fmt_f2(i.to_f64() * scale))
+priv fn build_coords_trim(padding: f64, scale: f64, count: u64) -> qr.core.F2Table {
+    let data = Writer.new(count * 24u64 + 128u64)
+    let offs = std.Vec.with_capacity<u64>(count + 1u64)
+    let fast = padding >= 0.0 && scale >= 0.0 && padding < 1_000_000_000.0 && scale < 1_000_000_000.0
+    if fast {
+        for i in 0..count {
+            offs.push(data.len())
+            data.push_bytes(b"M ")
+            push_cents_trim(mut data, cents_fast(padding + i.to_f64() * scale))
+        }
+    } else {
+        for i in 0..count {
+            offs.push(data.len())
+            data.push_bytes(b"M ")
+            data.ensure(512u64)
+            push_f2_trim(mut data, padding + i.to_f64() * scale)
+        }
     }
-    out
+    offs.push(data.len())
+    F2Table { data: Writer.into_vec(move data), offs }
+}
+
+priv fn build_square_tables(padding: f64, scale: f64, size: u64, tail_count: u64) -> qr.core.F2Table {
+    let data = Writer.new((size + tail_count) * 72u64 + 256u64)
+    let offs = std.Vec.with_capacity<u64>(size + tail_count + 1u64)
+    for i in 0..size {
+        offs.push(data.len())
+        data.push_bytes(b"M ")
+        push_f2(mut data, padding + i.to_f64() * scale)
+    }
+    let fast = padding >= 0.0 && scale >= 0.0 && padding < 1_000_000_000.0 && scale < 1_000_000_000.0
+    if fast {
+        let sc_c = cents_fast(scale)
+        for i in 1..=tail_count {
+            offs.push(data.len())
+            let wc = cents_fast(i.to_f64() * scale)
+            data.push_bytes(b" h ")
+            push_cents(mut data, wc)
+            data.push_bytes(b"v")
+            push_cents(mut data, sc_c)
+            data.push_bytes(b"h-")
+            push_cents(mut data, wc)
+            data.push_bytes(b"Z ")
+        }
+    } else {
+        let tw = Writer.new(64u64)
+        for i in 1..=tail_count {
+            offs.push(data.len())
+            tw.clear()
+            tw.ensure(512u64)
+            push_f2(mut tw, i.to_f64() * scale)
+            let ws = tw.view()
+            data.push_bytes(b" h ")
+            data.push_bytes(ws)
+            data.push_bytes(b"v")
+            data.ensure(512u64)
+            push_f2(mut data, scale)
+            data.push_bytes(b"h-")
+            data.push_bytes(ws)
+            data.push_bytes(b"Z ")
+        }
+    }
+    offs.push(data.len())
+    F2Table { data: Writer.into_vec(move data), offs }
+}
+
+priv fn build_smooth_tables(padding: f64, scale: f64, size: u64) -> qr.core.F2Table {
+    let radius = scale * 0.45
+    let data = Writer.new(size * 24u64 + 4096u64)
+    let offs = std.Vec.with_capacity<u64>(size + 17u64)
+    let fast = padding >= 0.0 && scale >= 0.0 && padding < 1_000_000_000.0 && scale < 1_000_000_000.0
+    if fast {
+        for i in 0..size {
+            offs.push(data.len())
+            data.push_bytes(b"M ")
+            push_cents_trim(mut data, cents_fast(padding + i.to_f64() * scale))
+        }
+    } else {
+        for i in 0..size {
+            offs.push(data.len())
+            data.push_bytes(b"M ")
+            push_f2_trim(mut data, padding + i.to_f64() * scale)
+        }
+    }
+    let r_c = cents_pos(radius)
+    let sr_c = cents_pos(scale - radius)
+    let s2r_c = cents_pos(scale - 2.0 * radius)
+    let scale_c = cents_pos(scale)
+    for mask in 0..16u64 {
+        offs.push(data.len())
+        let tl = (mask & 1u64) != 0u64
+        let tr = (mask & 2u64) != 0u64
+        let br = (mask & 4u64) != 0u64
+        let bl = (mask & 8u64) != 0u64
+        if tl {
+            data.push_bytes(b" m ")
+            push_cents_trim(mut data, r_c)
+            data.push_bytes(b" 0")
+        }
+        if !tl && !tr && !br && !bl {
+            data.push_bytes(b" h ")
+            push_cents_trim(mut data, scale_c)
+            data.push_bytes(b" v ")
+            push_cents_trim(mut data, scale_c)
+            data.push_bytes(b" h -")
+            push_cents_trim(mut data, scale_c)
+            data.push_bytes(b" Z ")
+            continue
+        }
+        data.push_bytes(b" h ")
+        push_cents_trim(mut data, if tl && tr { s2r_c } else if tl || tr { sr_c } else { scale_c })
+        if tr {
+            data.push_bytes(b" a ")
+            push_cents_trim(mut data, r_c); data.push_byte(' '); push_cents_trim(mut data, r_c)
+            data.push_bytes(b" 0 0 1 "); push_cents_trim(mut data, r_c); data.push_byte(' '); push_cents_trim(mut data, r_c)
+        }
+        data.push_bytes(b" v ")
+        push_cents_trim(mut data, if tr && br { s2r_c } else if tr || br { sr_c } else { scale_c })
+        if br {
+            data.push_bytes(b" a ")
+            push_cents_trim(mut data, r_c); data.push_byte(' '); push_cents_trim(mut data, r_c)
+            data.push_bytes(b" 0 0 1 -"); push_cents_trim(mut data, r_c); data.push_byte(' '); push_cents_trim(mut data, r_c)
+        }
+        data.push_bytes(b" h -")
+        push_cents_trim(mut data, if br && bl { s2r_c } else if br || bl { sr_c } else { scale_c })
+        if bl {
+            data.push_bytes(b" a ")
+            push_cents_trim(mut data, r_c); data.push_byte(' '); push_cents_trim(mut data, r_c)
+            data.push_bytes(b" 0 0 1 -"); push_cents_trim(mut data, r_c); data.push_bytes(b" -"); push_cents_trim(mut data, r_c)
+        }
+        data.push_bytes(b" v -")
+        push_cents_trim(mut data, if bl && tl { s2r_c } else if bl || tl { sr_c } else { scale_c })
+        if tl {
+            data.push_bytes(b" a ")
+            push_cents_trim(mut data, r_c); data.push_byte(' '); push_cents_trim(mut data, r_c)
+            data.push_bytes(b" 0 0 1 "); push_cents_trim(mut data, r_c); data.push_bytes(b" -"); push_cents_trim(mut data, r_c)
+        }
+        data.push_bytes(b" Z ")
+    }
+    offs.push(data.len())
+    F2Table { data: Writer.into_vec(move data), offs }
+}
+
+priv fn build_classy_tables(padding: f64, scale: f64, size: u64, tail_count: u64) -> qr.core.F2Table {
+    let data = Writer.new((size + tail_count) * 48u64 + 256u64)
+    let offs = std.Vec.with_capacity<u64>(size + tail_count + 1u64)
+    for i in 0..size {
+        offs.push(data.len())
+        data.push_bytes(b"M ")
+        push_f2_trim(mut data, padding + i.to_f64() * scale)
+    }
+    let fast = padding >= 0.0 && scale >= 0.0 && padding < 1_000_000_000.0 && scale < 1_000_000_000.0
+    if fast {
+        let sc_c = cents_fast(scale)
+        for i in 1..=tail_count {
+            offs.push(data.len())
+            let wc = cents_fast(i.to_f64() * scale)
+            data.push_bytes(b" h ")
+            push_cents_trim(mut data, wc)
+            data.push_bytes(b"v")
+            push_cents_trim(mut data, sc_c)
+            data.push_bytes(b"h-")
+            push_cents_trim(mut data, wc)
+            data.push_bytes(b"Z ")
+        }
+    } else {
+        let tw = Writer.new(64u64)
+        for i in 1..=tail_count {
+            offs.push(data.len())
+            tw.clear()
+            tw.ensure(512u64)
+            push_f2_trim(mut tw, i.to_f64() * scale)
+            let ws = tw.view()
+            data.push_bytes(b" h ")
+            data.push_bytes(ws)
+            data.push_bytes(b"v")
+            data.ensure(512u64)
+            push_f2_trim(mut data, scale)
+            data.push_bytes(b"h-")
+            data.push_bytes(ws)
+            data.push_bytes(b"Z ")
+        }
+    }
+    offs.push(data.len())
+    F2Table { data: Writer.into_vec(move data), offs }
 }
 
 struct CtaLayout {
@@ -192,131 +568,589 @@ priv fn inside_logo(geo: qr.core.LogoGeometry, shape: qr.core.LogoMaskShape, mod
     }
 }
 
-/// Builds a `(size + 2) * (size + 2)` byte grid with a 1-module zero border so
-/// neighbor lookups never branch on matrix bounds or recompute finder/logo checks.
-priv fn build_active_grid(
+/// Builds `(size + 2)` rows of 3-word module bitboards (1-module zero border)
+/// so neighbours and runs are evaluated with bitwise ops instead of per-cell branches.
+priv fn build_active_rows(
     matrix: qr.core.QrMatrix,
     geo: Option<qr.core.LogoGeometry>,
     logo_shape: qr.core.LogoMaskShape,
     padding: f64,
     scale: f64,
-) -> Vec<u8> {
+) -> Vec<u64> {
     let size = matrix.size
-    let stride = size + 2u64
-    let grid = std.Vec.filled<u8>(stride * stride, 0u8)
+    let all = 0xFFFF_FFFF_FFFF_FFFFu64
+    let rows = std.Vec.filled<u64>((size + 2u64) * 3u64, 0u64)
+    let pre = matrix.active_rows_view()
+    if pre.len() == rows.len() && pre.len() > 0u64 {
+        std.buf.copy_from_slice(mut rows.items, 0u64, pre, 0u64, pre.len())
+        let .Some(g) = geo else { return rows }
+        for y in 0..size {
+            let off = (y + 1u64) * 3u64
+            for x in 0..size {
+                let bit = 1u64 << (x & 63u64)
+                let wi = off + (x >> 6u64)
+                if (rows[wi] & bit) == 0u64 { continue }
+                if inside_logo(g, logo_shape, x, y, padding, scale) {
+                    rows[wi] = rows[wi] & (all ^ bit)
+                }
+            }
+        }
+        return rows
+    }
     let far = size.saturating_sub(FINDER_SIZE)
     let mods: [bool] = matrix.modules
+    let left_keep0 = all ^ 0x7Fu64
+    let rk0: u64 = all
+    let rk1: u64 = all
+    let rk2: u64 = all
+    for k in 0..7u64 {
+        let x = far + k
+        if x < 64u64 {
+            rk0 = rk0 & (all ^ (1u64 << x))
+        } else if x < 128u64 {
+            rk1 = rk1 & (all ^ (1u64 << (x - 64u64)))
+        } else {
+            rk2 = rk2 & (all ^ (1u64 << (x - 128u64)))
+        }
+    }
     match geo {
         .None => {
+            let lim0 = if size < 64u64 { size } else { 64u64 }
+            let lim1 = if size < 128u64 { size } else { 128u64 }
             for y in 0..size {
                 let row = y * size
-                let grow = (y + 1u64) * stride + 1u64
-                let in_finder_y_top = y < FINDER_SIZE
-                let in_finder_y_bot = y >= far
-                for x in 0..size {
-                    if !mods[row + x] { continue }
-                    if (in_finder_y_top && (x < FINDER_SIZE || x >= far)) || (in_finder_y_bot && x < FINDER_SIZE) {
-                        continue
-                    }
-                    grid[grow + x] = 1u8
+                let w0: u64 = 0u64
+                let w1: u64 = 0u64
+                let w2: u64 = 0u64
+                for x in 0..lim0 {
+                    if mods[row + x] { w0 = w0 | (1u64 << x) }
                 }
+                if size > 64u64 {
+                    for x in 64u64..lim1 {
+                        if mods[row + x] { w1 = w1 | (1u64 << (x - 64u64)) }
+                    }
+                }
+                if size > 128u64 {
+                    for x in 128u64..size {
+                        if mods[row + x] { w2 = w2 | (1u64 << (x - 128u64)) }
+                    }
+                }
+                let in_top = y < FINDER_SIZE
+                let in_bot = y >= far
+                if in_top || in_bot {
+                    w0 = w0 & left_keep0
+                }
+                if in_top {
+                    w0 = w0 & rk0
+                    w1 = w1 & rk1
+                    w2 = w2 & rk2
+                }
+                let off = (y + 1u64) * 3u64
+                rows[off] = w0
+                rows[off + 1u64] = w1
+                rows[off + 2u64] = w2
             }
         }
         .Some(g) => {
             for y in 0..size {
                 let row = y * size
-                let grow = (y + 1u64) * stride + 1u64
-                let in_finder_y_top = y < FINDER_SIZE
-                let in_finder_y_bot = y >= far
+                let in_top = y < FINDER_SIZE
+                let in_bot = y >= far
+                let w0: u64 = 0u64
+                let w1: u64 = 0u64
+                let w2: u64 = 0u64
                 for x in 0..size {
                     if !mods[row + x] { continue }
-                    if (in_finder_y_top && (x < FINDER_SIZE || x >= far)) || (in_finder_y_bot && x < FINDER_SIZE) {
-                        continue
-                    }
+                    if (in_top && (x < FINDER_SIZE || x >= far)) || (in_bot && x < FINDER_SIZE) { continue }
                     if inside_logo(g, logo_shape, x, y, padding, scale) { continue }
-                    grid[grow + x] = 1u8
+                    if x < 64u64 {
+                        w0 = w0 | (1u64 << x)
+                    } else if x < 128u64 {
+                        w1 = w1 | (1u64 << (x - 64u64))
+                    } else {
+                        w2 = w2 | (1u64 << (x - 128u64))
+                    }
                 }
+                let off = (y + 1u64) * 3u64
+                rows[off] = w0
+                rows[off + 1u64] = w1
+                rows[off + 2u64] = w2
             }
         }
     }
-    grid
+    rows
+}
+
+priv fn max_row_run(rows: [u64], size: u64) -> u64 {
+    let maxr: u64 = 1u64
+    for y in 0..size {
+        let base = (y + 1u64) * 3u64
+        let a0: u64 = rows[base]
+        let a1: u64 = rows[base + 1u64]
+        let a2: u64 = rows[base + 2u64]
+        let len: u64 = 0u64
+        while (a0 | a1 | a2) != 0u64 {
+            len += 1u64
+            let n0 = a0 & ((a0 >> 1u64) | (a1 << 63u64))
+            let n1 = a1 & ((a1 >> 1u64) | (a2 << 63u64))
+            let n2 = a2 & (a2 >> 1u64)
+            a0 = n0
+            a1 = n1
+            a2 = n2
+        }
+        if len > maxr { maxr = len }
+    }
+    maxr
+}
+
+priv fn max_table_entry(data: [u8], offs: [u64]) -> u64 {
+    let _ = data
+    let m: u64 = 0u64
+    let n = offs.len() - 1u64
+    for i in 0..n {
+        let l = offs[i + 1u64] - offs[i]
+        if l > m { m = l }
+    }
+    m
+}
+
+@inline(always)
+priv fn emit_bits(
+    mut out: qr.core.Writer,
+    m0: u64,
+    m1: u64,
+    m2: u64,
+    data: [u8],
+    offs: [u64],
+    y_str: [u8],
+    suffix: [u8],
+) {
+    let a = m0
+    while a != 0u64 {
+        let bit = std.u64.trailing_zeros(a)
+        let x = bit
+        out.push_bytes(data[offs[x]..offs[x + 1u64]])
+        out.push_bytes(y_str)
+        out.push_bytes(suffix)
+        a = a & (a - 1u64)
+    }
+    let b = m1
+    while b != 0u64 {
+        let bit = std.u64.trailing_zeros(b)
+        let x = 64u64 + bit
+        out.push_bytes(data[offs[x]..offs[x + 1u64]])
+        out.push_bytes(y_str)
+        out.push_bytes(suffix)
+        b = b & (b - 1u64)
+    }
+    let c = m2
+    while c != 0u64 {
+        let bit = std.u64.trailing_zeros(c)
+        let x = 128u64 + bit
+        out.push_bytes(data[offs[x]..offs[x + 1u64]])
+        out.push_bytes(y_str)
+        out.push_bytes(suffix)
+        c = c & (c - 1u64)
+    }
 }
 
 @inline
-priv fn push_circle_b(mut out: std.bytes.Bytes, cx: f64, cy: f64, radius: f64) {
-    let d = 2.0 * radius
-    out.push_bytes(b"M ")
-    push_f2(mut out, cx - radius)
-    out.push_byte(' ')
-    push_f2(mut out, cy)
-    out.push_bytes(b" a ")
-    push_f2(mut out, radius)
-    out.push_byte(' ')
-    push_f2(mut out, radius)
-    out.push_bytes(b" 0 1 0 ")
-    push_f2(mut out, d)
-    out.push_bytes(b" 0 a ")
-    push_f2(mut out, radius)
-    out.push_byte(' ')
-    push_f2(mut out, radius)
-    out.push_bytes(b" 0 1 0 -")
-    push_f2(mut out, d)
-    out.push_bytes(b" 0 Z ")
+priv fn shift_left_1(a0: u64, a1: u64, a2: u64) -> (u64, u64, u64) {
+    (a0 << 1u64, (a1 << 1u64) | (a0 >> 63u64), (a2 << 1u64) | (a1 >> 63u64))
 }
 
-priv fn push_rounded_path_b(
-    mut out: std.bytes.Bytes,
-    x: f64,
-    y: f64,
-    scale: f64,
-    tl: f64,
-    tr: f64,
-    br: f64,
-    bl: f64,
-    s_scale: str,
-    s_r: str,
-    s_sr: str,
-    s_s2r: str,
-    s_arc_tr: str,
-    s_arc_br: str,
-    s_arc_bl: str,
-    s_arc_tl: str,
-    s_sq_tail: str,
+@inline
+priv fn shift_right_1(a0: u64, a1: u64, a2: u64) -> (u64, u64, u64) {
+    ((a0 >> 1u64) | (a1 << 63u64), (a1 >> 1u64) | (a2 << 63u64), a2 >> 1u64)
+}
+
+@inline(always)
+priv fn emit_run_word(
+    mut out: qr.core.Writer,
+    m0: u64,
+    base_x: u64,
+    data: [u8],
+    offs: [u64],
+    y_str: [u8],
+    b_tail: u64,
 ) {
-    if tl == 0.0 && tr == 0.0 && br == 0.0 && bl == 0.0 {
-        out.push_bytes(b"M ")
-        push_f2(mut out, x)
-        out.push_byte(' ')
-        push_f2(mut out, y)
-        out.push_str(s_sq_tail)
-        return
+    let all = 0xFFFF_FFFF_FFFF_FFFFu64
+    let m = m0
+    while m != 0u64 {
+        let bit = std.u64.trailing_zeros(m)
+        let x = base_x + bit
+        let shifted = m >> bit
+        let len = if shifted == all { 64u64 } else { std.u64.trailing_zeros(shifted ^ all) }
+        if len >= 64u64 {
+            m = 0u64
+        } else {
+            m = m & (all ^ (((1u64 << len) - 1u64) << bit))
+        }
+        out.push_bytes(data[offs[x]..offs[x + 1u64]])
+        out.push_bytes(y_str)
+        let ti = b_tail + len - 1u64
+        out.push_bytes(data[offs[ti]..offs[ti + 1u64]])
     }
-    out.push_bytes(b"M ")
-    if tl > 0.0 {
-        push_f2(mut out, x + tl)
-    } else {
-        push_f2(mut out, x)
+}
+
+@inline(always)
+priv fn emit_runs(
+    mut out: qr.core.Writer,
+    f0: u64,
+    f1: u64,
+    f2: u64,
+    data: [u8],
+    offs: [u64],
+    y_str: [u8],
+    b_tail: u64,
+) {
+    emit_run_word(mut out, f0, 0u64, data, offs, y_str, b_tail)
+    emit_run_word(mut out, f1, 64u64, data, offs, y_str, b_tail)
+    emit_run_word(mut out, f2, 128u64, data, offs, y_str, b_tail)
+}
+
+@inline(never)
+priv fn emit_path_Square(mut out: qr.core.Writer, rows: [u64], size: u64, padding: f64, scale: f64) {
+    let tail_count = max_row_run(rows, size)
+    let t = build_square_tables(padding, scale, size, tail_count)
+    let data: [u8] = t.data
+    let offs: [u64] = t.offs
+    let b_tail = size
+    let mx = max_table_entry(data, offs)
+    let row_spare = size * mx * 3u64 + 64u64
+    for y in 0..size {
+        out.ensure(row_spare)
+        let base = (y + 1u64) * 3u64
+        let y_str = data[offs[y] + 1u64..offs[y + 1u64]]
+        emit_runs(mut out, rows[base], rows[base + 1u64], rows[base + 2u64], data, offs, y_str, b_tail)
     }
-    out.push_byte(' ')
-    push_f2(mut out, y)
-    out.push_bytes(b" h ")
-    let top_s = if tl > 0.0 && tr > 0.0 { s_s2r } else if tl > 0.0 || tr > 0.0 { s_sr } else { s_scale }
-    out.push_str(top_s)
-    if tr > 0.0 { out.push_str(s_arc_tr) }
-    out.push_bytes(b" v ")
-    let right_s = if tr > 0.0 && br > 0.0 { s_s2r } else if tr > 0.0 || br > 0.0 { s_sr } else { s_scale }
-    out.push_str(right_s)
-    if br > 0.0 { out.push_str(s_arc_br) }
-    out.push_bytes(b" h -")
-    let bot_s = if br > 0.0 && bl > 0.0 { s_s2r } else if br > 0.0 || bl > 0.0 { s_sr } else { s_scale }
-    out.push_str(bot_s)
-    if bl > 0.0 { out.push_str(s_arc_bl) }
-    out.push_bytes(b" v -")
-    let left_s = if bl > 0.0 && tl > 0.0 { s_s2r } else if bl > 0.0 || tl > 0.0 { s_sr } else { s_scale }
-    out.push_str(left_s)
-    if tl > 0.0 { out.push_str(s_arc_tl) }
-    out.push_bytes(b" Z ")
-    let _ = s_r
+}
+
+@inline(never)
+priv fn emit_path_Dots(mut out: qr.core.Writer, rows: [u64], size: u64, padding: f64, scale: f64) {
+    let half = scale * 0.5
+    let d = 2.0 * half
+    let t = build_coords_trim(padding, scale, size)
+    let data: [u8] = t.data
+    let offs: [u64] = t.offs
+    let h_c = cents_pos(half)
+    let d_c = cents_pos(d)
+    let fb = Writer.new(1024u64)
+    fb.push_bytes(b"m0 ")
+    push_cents_trim(mut fb, h_c)
+    fb.push_bytes(b"a")
+    push_cents_trim(mut fb, h_c)
+    fb.push_byte(' ')
+    push_cents_trim(mut fb, h_c)
+    fb.push_bytes(b" 0 1 0 ")
+    push_cents_trim(mut fb, d_c)
+    fb.push_bytes(b" 0a")
+    push_cents_trim(mut fb, h_c)
+    fb.push_byte(' ')
+    push_cents_trim(mut fb, h_c)
+    fb.push_bytes(b" 0 1 0 -")
+    push_cents_trim(mut fb, d_c)
+    fb.push_bytes(b" 0Z ")
+    let dot_tail: [u8] = Writer.into_vec(move fb)
+    let mx = max_table_entry(data, offs)
+    let side = if mx > dot_tail.len() { mx } else { dot_tail.len() }
+    let row_spare = size * (side + mx * 2u64) + 64u64
+    for y in 0..size {
+        out.ensure(row_spare)
+        let base = (y + 1u64) * 3u64
+        let y_str = data[offs[y] + 1u64..offs[y + 1u64]]
+        emit_bits(mut out, rows[base], rows[base + 1u64], rows[base + 2u64], data, offs, y_str, dot_tail)
+    }
+}
+
+@inline(never)
+priv fn emit_path_Smooth(mut out: qr.core.Writer, rows: [u64], size: u64, padding: f64, scale: f64) {
+    let t = build_smooth_tables(padding, scale, size)
+    let data: [u8] = t.data
+    let offs: [u64] = t.offs
+    let b_sfx = size
+    let all = 0xFFFF_FFFF_FFFF_FFFFu64
+    let mx = max_table_entry(data, offs)
+    let row_spare = size * mx * 3u64 + 64u64
+    for y in 0..size {
+        out.ensure(row_spare)
+        let base = (y + 1u64) * 3u64
+        let y_str = data[offs[y] + 1u64..offs[y + 1u64]]
+        let a0 = rows[base]
+        let a1 = rows[base + 1u64]
+        let a2 = rows[base + 2u64]
+        let lr = shift_left_1(a0, a1, a2)
+        let rr = shift_right_1(a0, a1, a2)
+        let t0 = rows[base - 3u64]
+        let t1 = rows[base - 2u64]
+        let t2 = rows[base - 1u64]
+        let b0 = rows[base + 3u64]
+        let b1 = rows[base + 4u64]
+        let b2 = rows[base + 5u64]
+        for wi in 0..3u64 {
+            let a = if wi == 0u64 { a0 } else if wi == 1u64 { a1 } else { a2 }
+            if a == 0u64 { continue }
+            let l = if wi == 0u64 { lr.0 } else if wi == 1u64 { lr.1 } else { lr.2 }
+            let r = if wi == 0u64 { rr.0 } else if wi == 1u64 { rr.1 } else { rr.2 }
+            let top = if wi == 0u64 { t0 } else if wi == 1u64 { t1 } else { t2 }
+            let bot = if wi == 0u64 { b0 } else if wi == 1u64 { b1 } else { b2 }
+            let tl_m = a & (all ^ l) & (all ^ top)
+            let tr_m = a & (all ^ r) & (all ^ top)
+            let br_m = a & (all ^ r) & (all ^ bot)
+            let bl_m = a & (all ^ l) & (all ^ bot)
+            let m = a
+            let base_x = wi * 64u64
+            while m != 0u64 {
+                let bit = std.u64.trailing_zeros(m)
+                let x = base_x + bit
+                let mut_mask: u64 = 0u64
+                if ((tl_m >> bit) & 1u64) != 0u64 { mut_mask = mut_mask | 1u64 }
+                if ((tr_m >> bit) & 1u64) != 0u64 { mut_mask = mut_mask | 2u64 }
+                if ((br_m >> bit) & 1u64) != 0u64 { mut_mask = mut_mask | 4u64 }
+                if ((bl_m >> bit) & 1u64) != 0u64 { mut_mask = mut_mask | 8u64 }
+                out.push_bytes(data[offs[x]..offs[x + 1u64]])
+                out.push_bytes(y_str)
+                let si = b_sfx + mut_mask
+                out.push_bytes(data[offs[si]..offs[si + 1u64]])
+                m = m & (m - 1u64)
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn classify_word(a: u64, l: u64, r: u64, top: u64, bot: u64) -> (u64, u64, u64, u64) {
+    let all = 0xFFFF_FFFF_FFFF_FFFFu64
+    let iso = a & (all ^ l) & (all ^ r) & (all ^ top) & (all ^ bot)
+    let tl = a & (all ^ (l | top)) & (all ^ iso)
+    let br = a & (all ^ (r | bot)) & (all ^ (tl | iso))
+    let fu = a & (all ^ (iso | tl | br))
+    (iso, tl, br, fu)
+}
+
+@inline(never)
+priv fn emit_path_Classy(mut out: qr.core.Writer, rows: [u64], size: u64, padding: f64, scale: f64) {
+    let radius = scale * 0.5
+    let sr = scale - radius
+    let tail_count = max_row_run(rows, size)
+    let t = build_classy_tables(padding, scale, size, tail_count)
+    let data: [u8] = t.data
+    let offs: [u64] = t.offs
+    let b_tail = size
+    let r_c = cents_pos(radius)
+    let sr_c = cents_pos(sr)
+    let sc_c = cents_pos(scale)
+    let fb = Writer.new(2048u64)
+    let f_offs0 = fb.len()
+    fb.push_bytes(b"m"); push_cents_trim(mut fb, r_c); fb.push_bytes(b" 0h")
+    push_cents_trim(mut fb, sr_c)
+    fb.push_bytes(b"v"); push_cents_trim(mut fb, sc_c)
+    fb.push_bytes(b"h-"); push_cents_trim(mut fb, sc_c)
+    fb.push_bytes(b"v-"); push_cents_trim(mut fb, sr_c)
+    fb.push_bytes(b"a"); push_cents_trim(mut fb, r_c); fb.push_byte(' '); push_cents_trim(mut fb, r_c)
+    fb.push_bytes(b" 0 0 1 "); push_cents_trim(mut fb, r_c); fb.push_bytes(b"-"); push_cents_trim(mut fb, r_c)
+    fb.push_bytes(b"Z ")
+    let f_offs1 = fb.len()
+    fb.push_bytes(b"h"); push_cents_trim(mut fb, sc_c)
+    fb.push_bytes(b"v"); push_cents_trim(mut fb, sr_c)
+    fb.push_bytes(b"a"); push_cents_trim(mut fb, r_c); fb.push_byte(' '); push_cents_trim(mut fb, r_c)
+    fb.push_bytes(b" 0 0 1 -"); push_cents_trim(mut fb, r_c); fb.push_byte(' '); push_cents_trim(mut fb, r_c)
+    fb.push_bytes(b"h-"); push_cents_trim(mut fb, sr_c)
+    fb.push_bytes(b"v-"); push_cents_trim(mut fb, sc_c)
+    fb.push_bytes(b"Z ")
+    let f_offs2 = fb.len()
+    fb.push_bytes(b"m"); push_cents_trim(mut fb, r_c); fb.push_bytes(b" 0h")
+    push_cents_trim(mut fb, sr_c)
+    fb.push_bytes(b"v"); push_cents_trim(mut fb, sr_c)
+    fb.push_bytes(b"a"); push_cents_trim(mut fb, r_c); fb.push_byte(' '); push_cents_trim(mut fb, r_c)
+    fb.push_bytes(b" 0 0 1 -"); push_cents_trim(mut fb, r_c); fb.push_byte(' '); push_cents_trim(mut fb, r_c)
+    fb.push_bytes(b"h-"); push_cents_trim(mut fb, sr_c)
+    fb.push_bytes(b"v-"); push_cents_trim(mut fb, sr_c)
+    fb.push_bytes(b"a"); push_cents_trim(mut fb, r_c); fb.push_byte(' '); push_cents_trim(mut fb, r_c)
+    fb.push_bytes(b" 0 0 1 "); push_cents_trim(mut fb, r_c); fb.push_bytes(b"-"); push_cents_trim(mut fb, r_c)
+    fb.push_bytes(b"Z ")
+    let f_offs3 = fb.len()
+    let fdata: [u8] = Writer.into_vec(move fb)
+    let tl_only: [u8] = fdata[f_offs0..f_offs1]
+    let br_only: [u8] = fdata[f_offs1..f_offs2]
+    let tl_br: [u8] = fdata[f_offs2..f_offs3]
+    let mx = max_table_entry(data, offs)
+    let fx = if tl_br.len() > tl_only.len() { tl_br.len() } else { tl_only.len() }
+    let fx2 = if fx > br_only.len() { fx } else { br_only.len() }
+    let side = if mx > fx2 { mx } else { fx2 }
+    let row_spare = size * (side + mx * 2u64) + 64u64
+    for y in 0..size {
+        out.ensure(row_spare)
+        let base = (y + 1u64) * 3u64
+        let y_str = data[offs[y] + 1u64..offs[y + 1u64]]
+        let a0 = rows[base]
+        let a1 = rows[base + 1u64]
+        let a2 = rows[base + 2u64]
+        let lr = shift_left_1(a0, a1, a2)
+        let rr = shift_right_1(a0, a1, a2)
+        let t0 = rows[base - 3u64]
+        let t1 = rows[base - 2u64]
+        let t2 = rows[base - 1u64]
+        let b0 = rows[base + 3u64]
+        let b1 = rows[base + 4u64]
+        let b2 = rows[base + 5u64]
+        let c0 = classify_word(a0, lr.0, rr.0, t0, b0)
+        let c1 = classify_word(a1, lr.1, rr.1, t1, b1)
+        let c2 = classify_word(a2, lr.2, rr.2, t2, b2)
+        let iso0 = c0.0
+        let tl0 = c0.1
+        let br0 = c0.2
+        let fu0 = c0.3
+        let iso1 = c1.0
+        let tl1 = c1.1
+        let br1 = c1.2
+        let fu1 = c1.3
+        let iso2 = c2.0
+        let tl2 = c2.1
+        let br2 = c2.2
+        let fu2 = c2.3
+        emit_bits(mut out, iso0, iso1, iso2, data, offs, y_str, tl_br)
+        emit_bits(mut out, tl0, tl1, tl2, data, offs, y_str, tl_only)
+        emit_bits(mut out, br0, br1, br2, data, offs, y_str, br_only)
+        emit_runs(mut out, fu0, fu1, fu2, data, offs, y_str, b_tail)
+    }
+}
+
+@inline
+priv fn push_arc_circle(mut b: qr.core.Writer, r_c: u64, d_c: u64) {
+    b.push_bytes(b"a")
+    push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+    b.push_bytes(b" 0 1 0 "); push_cents(mut b, d_c)
+    b.push_bytes(b" 0a")
+    push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+    b.push_bytes(b" 0 1 0 -"); push_cents(mut b, d_c)
+    b.push_bytes(b" 0Z ")
+}
+
+priv fn push_eye_frame_suffix(mut b: qr.core.Writer, shape: qr.core.EyeFrameShape, scale: f64) {
+    let frame_size = 7.0 * scale
+    match shape {
+        .Circle => {
+            let r = frame_size / 2.0
+            let r_c = cents_pos(r)
+            let d_c = cents_pos(2.0 * r)
+            b.push_bytes(b"m0 ")
+            push_cents(mut b, r_c)
+            push_arc_circle(mut b, r_c, d_c)
+            let ir = r - scale
+            b.push_bytes(b"m")
+            push_cents(mut b, cents_pos(scale))
+            b.push_bytes(b" 0")
+            push_arc_circle(mut b, cents_pos(ir), cents_pos(2.0 * ir))
+        }
+        .Rounded => {
+            let r = scale * 1.8
+            let ir = scale * 0.8
+            let st = frame_size - 2.0 * r
+            let ist = (frame_size - 2.0 * scale) - 2.0 * ir
+            let r_c = cents_pos(r)
+            let ir_c = cents_pos(ir)
+            let st_c = cents_pos(st)
+            let ist_c = cents_pos(ist)
+            let sc_c = cents_pos(scale)
+            b.push_bytes(b"m")
+            push_cents(mut b, r_c)
+            b.push_bytes(b" 0h"); push_cents(mut b, st_c)
+            b.push_bytes(b" a"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 0 1 "); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" v"); push_cents(mut b, st_c)
+            b.push_bytes(b" a"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 0 1 -"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" h-"); push_cents(mut b, st_c)
+            b.push_bytes(b" a"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 0 1 -"); push_cents(mut b, r_c); b.push_bytes(b" -"); push_cents(mut b, r_c)
+            b.push_bytes(b" v-"); push_cents(mut b, st_c)
+            b.push_bytes(b" a"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 0 1 "); push_cents(mut b, r_c); b.push_bytes(b" -"); push_cents(mut b, r_c)
+            b.push_bytes(b" Z m0 "); push_cents(mut b, sc_c)
+            b.push_bytes(b" h"); push_cents(mut b, ist_c)
+            b.push_bytes(b" a"); push_cents(mut b, ir_c); b.push_byte(' '); push_cents(mut b, ir_c)
+            b.push_bytes(b" 0 0 1 "); push_cents(mut b, ir_c); b.push_byte(' '); push_cents(mut b, ir_c)
+            b.push_bytes(b" v"); push_cents(mut b, ist_c)
+            b.push_bytes(b" a"); push_cents(mut b, ir_c); b.push_byte(' '); push_cents(mut b, ir_c)
+            b.push_bytes(b" 0 0 1 -"); push_cents(mut b, ir_c); b.push_byte(' '); push_cents(mut b, ir_c)
+            b.push_bytes(b" h-"); push_cents(mut b, ist_c)
+            b.push_bytes(b" a"); push_cents(mut b, ir_c); b.push_byte(' '); push_cents(mut b, ir_c)
+            b.push_bytes(b" 0 0 1 -"); push_cents(mut b, ir_c); b.push_bytes(b" -"); push_cents(mut b, ir_c)
+            b.push_bytes(b" v-"); push_cents(mut b, ist_c)
+            b.push_bytes(b" a"); push_cents(mut b, ir_c); b.push_byte(' '); push_cents(mut b, ir_c)
+            b.push_bytes(b" 0 0 1 "); push_cents(mut b, ir_c); b.push_bytes(b" -"); push_cents(mut b, ir_c)
+            b.push_bytes(b" Z ")
+        }
+        .Square => {
+            let inner_size = frame_size - 2.0 * scale
+            let fs_c = cents_pos(frame_size)
+            let is_c = cents_pos(inner_size)
+            let sc_c = cents_pos(scale)
+            b.push_bytes(b"h"); push_cents(mut b, fs_c)
+            b.push_bytes(b" v"); push_cents(mut b, fs_c)
+            b.push_bytes(b" h-"); push_cents(mut b, fs_c)
+            b.push_bytes(b" Z m"); push_cents(mut b, sc_c)
+            b.push_byte(' '); push_cents(mut b, sc_c)
+            b.push_bytes(b" h"); push_cents(mut b, is_c)
+            b.push_bytes(b" v"); push_cents(mut b, is_c)
+            b.push_bytes(b" h-"); push_cents(mut b, is_c)
+            b.push_bytes(b" Z ")
+        }
+    }
+}
+
+priv fn push_eye_dot_suffix(mut b: qr.core.Writer, shape: qr.core.EyeDotShape, scale: f64) {
+    let dot_size = 3.0 * scale
+    match shape {
+        .Circle => {
+            let r = dot_size / 2.0
+            let d = 2.0 * r
+            let r_c = cents_pos(r)
+            let d_c = cents_pos(d)
+            let s2_c = cents_pos(2.0 * scale)
+            let y_c = cents_pos(2.0 * scale + r)
+            b.push_bytes(b"m"); push_cents(mut b, s2_c); b.push_byte(' '); push_cents(mut b, y_c)
+            b.push_bytes(b" a")
+            push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 1 0 "); push_cents(mut b, d_c)
+            b.push_bytes(b" 0 a")
+            push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 1 0 -"); push_cents(mut b, d_c)
+            b.push_bytes(b" 0 Z ")
+        }
+        .Rounded => {
+            let r = scale * 0.9
+            let st = dot_size - 2.0 * r
+            let r_c = cents_pos(r)
+            let st_c = cents_pos(st)
+            let s2_c = cents_pos(2.0 * scale)
+            let x_c = cents_pos(2.0 * scale + r)
+            b.push_bytes(b"m"); push_cents(mut b, x_c); b.push_byte(' '); push_cents(mut b, s2_c)
+            b.push_bytes(b" h"); push_cents(mut b, st_c)
+            b.push_bytes(b" a"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 0 1 "); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" v"); push_cents(mut b, st_c)
+            b.push_bytes(b" a"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 0 1 -"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" h-"); push_cents(mut b, st_c)
+            b.push_bytes(b" a"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 0 1 -"); push_cents(mut b, r_c); b.push_bytes(b" -"); push_cents(mut b, r_c)
+            b.push_bytes(b" v-"); push_cents(mut b, st_c)
+            b.push_bytes(b" a"); push_cents(mut b, r_c); b.push_byte(' '); push_cents(mut b, r_c)
+            b.push_bytes(b" 0 0 1 "); push_cents(mut b, r_c); b.push_bytes(b" -"); push_cents(mut b, r_c)
+            b.push_bytes(b" Z ")
+        }
+        .Square => {
+            let ds_c = cents_pos(dot_size)
+            let s2_c = cents_pos(2.0 * scale)
+            b.push_bytes(b"m"); push_cents(mut b, s2_c); b.push_byte(' '); push_cents(mut b, s2_c)
+            b.push_bytes(b" h"); push_cents(mut b, ds_c)
+            b.push_bytes(b" v"); push_cents(mut b, ds_c)
+            b.push_bytes(b" h-"); push_cents(mut b, ds_c)
+            b.push_bytes(b" Z ")
+        }
+    }
 }
 
 /// Renders `matrix` as a standalone SVG document.
@@ -342,26 +1176,48 @@ pub fn render_svg(matrix: qr.core.QrMatrix, config: qr.core.VectorRenderConfig) 
     }
 
     let logo_extra: u64 = match config.logo {
-        .Some(l) => l.data_url.len() + 256u64,
+        .Some(l) => l.data_url.len() + 512u64,
+        .None => 0u64,
+    }
+    let mut_base = 3072u64 + logo_extra + config.code_color.len() + 256u64
+    mut_base += match config.alt_text {
+        .Some(t) => t.len(),
+        .None => 0u64,
+    }
+    mut_base += match config.eye_color { .Some(c) => c.len(), .None => 0u64 }
+    mut_base += match config.eye_dot_color { .Some(c) => c.len(), .None => 0u64 }
+    mut_base += match config.bg_color { .Some(c) => c.len(), .None => 0u64 }
+    mut_base += match config.gradient {
+        .Some(g) => match g {
+            .Linear { color_start, color_end, .. } => color_start.len() + color_end.len(),
+            .Radial { color_start, color_end } => color_start.len() + color_end.len(),
+        },
+        .None => 0u64,
+    }
+    mut_base += match config.cta {
+        .Some(c) => c.text.len() + c.color.len() + 128u64,
         .None => 0u64,
     }
     let cap_per_mod: u64 = match config.module_shape {
-        .Square => 8u64,
-        .Dots => 28u64,
-        .Smooth => 44u64,
-        .Classy => 36u64,
+        .Square => 14u64,
+        .Dots => 20u64,
+        .Smooth => 26u64,
+        .Classy => 19u64,
     }
-    let out = std.bytes.Bytes.with_capacity(1024u64 + size * size * cap_per_mod + logo_extra)
+    let out = Writer.new(mut_base + size * size * cap_per_mod)
+    let dims_fast = qr_width >= 0.0 && qr_width < 1_000_000_000.0 && full_height >= 0.0 && full_height < 1_000_000_000.0
+    let qw_c = cents_pos(qr_width)
+    let fh_c = cents_pos(full_height)
 
     // SVG header and title.
     out.push_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 ")
-    push_f2(mut out, qr_width)
+    if dims_fast { push_cents(mut out, qw_c) } else { push_f2(mut out, qr_width) }
     out.push_byte(' ')
-    push_f2(mut out, full_height)
+    if dims_fast { push_cents(mut out, fh_c) } else { push_f2(mut out, full_height) }
     out.push_bytes(b"\" width=\"")
-    push_f2(mut out, qr_width)
+    if dims_fast { push_cents(mut out, qw_c) } else { push_f2(mut out, qr_width) }
     out.push_bytes(b"\" height=\"")
-    push_f2(mut out, full_height)
+    if dims_fast { push_cents(mut out, fh_c) } else { push_f2(mut out, full_height) }
     out.push_bytes(b"\" shape-rendering=\"geometricPrecision\"><title>")
     match config.alt_text {
         .Some(t) => out.push_str(t),
@@ -469,9 +1325,9 @@ pub fn render_svg(matrix: qr.core.QrMatrix, config: qr.core.VectorRenderConfig) 
     match config.bg_color {
         .Some(background) => {
             out.push_bytes(b"<rect width=\"")
-            push_f2(mut out, qr_width)
+            if dims_fast { push_cents(mut out, qw_c) } else { push_f2(mut out, qr_width) }
             out.push_bytes(b"\" height=\"")
-            push_f2(mut out, full_height)
+            if dims_fast { push_cents(mut out, fh_c) } else { push_f2(mut out, full_height) }
             out.push_bytes(b"\" fill=\"")
             out.push_str(background)
             out.push_bytes(b"\"/>")
@@ -480,8 +1336,6 @@ pub fn render_svg(matrix: qr.core.QrMatrix, config: qr.core.VectorRenderConfig) 
     }
 
     // Body modules path.
-    let active = build_active_grid(matrix, geo, logo_shape, padding, scale)
-    let stride = size + 2u64
     let body_fill: str = match config.gradient {
         .Some(_) => "url(#qr-grad)"
         .None => config.code_color.clone(),
@@ -499,140 +1353,26 @@ pub fn render_svg(matrix: qr.core.QrMatrix, config: qr.core.VectorRenderConfig) 
     out.push_bytes(b"<path d=\"")
     let d_start_len = out.len()
 
-    let s_scale = fmt_f2(scale)
-    let s_sq_tail = " h ${s_scale} v ${s_scale} h -${s_scale} Z "
-    let coords = format_coord_table(padding, scale, size)
-    let active_s: [u8] = active
-
-    match config.module_shape {
-        .Square => {
-            let v_tail = " v ${s_scale} h -"
-            let w_strs = format_width_table(scale, size)
-            for y in 0..size {
-                let grow = (y + 1u64) * stride + 1u64
-                let y_str = coords[y]
-                let x: u64 = 0u64
-                while x < size {
-                    if active_s[grow + x] == 0u8 {
-                        x += 1u64
-                        continue
-                    }
-                    let run_start = x
-                    while x < size && active_s[grow + x] != 0u8 {
-                        x += 1u64
-                    }
-                    let width_str = w_strs[x - run_start]
-                    out.push_bytes(b"M ")
-                    out.push_str(coords[run_start])
-                    out.push_byte(' ')
-                    out.push_str(y_str)
-                    out.push_bytes(b" h ")
-                    out.push_str(width_str)
-                    out.push_str(v_tail)
-                    out.push_str(width_str)
-                    out.push_bytes(b" Z ")
-                }
-            }
+    let pre_rows = matrix.active_rows_view()
+    if geo is .None && pre_rows.len() > 0u64 {
+        match config.module_shape {
+            .Square => emit_path_Square(mut out, pre_rows, size, padding, scale)
+            .Dots => emit_path_Dots(mut out, pre_rows, size, padding, scale)
+            .Smooth => emit_path_Smooth(mut out, pre_rows, size, padding, scale)
+            .Classy => emit_path_Classy(mut out, pre_rows, size, padding, scale)
         }
-        .Dots => {
-            let half = scale * 0.5
-            let d = 2.0 * half
-            let s_r = fmt_f2(half)
-            let s_d = fmt_f2(d)
-            let dot_tail = " a ${s_r} ${s_r} 0 1 0 ${s_d} 0 a ${s_r} ${s_r} 0 1 0 -${s_d} 0 Z "
-            let cy_coords = format_coord_table(padding + half, scale, size)
-            for y in 0..size {
-                let grow = (y + 1u64) * stride + 1u64
-                let cy_str = cy_coords[y]
-                for x in 0..size {
-                    if active_s[grow + x] == 0u8 { continue }
-                    out.push_bytes(b"M ")
-                    out.push_str(coords[x])
-                    out.push_byte(' ')
-                    out.push_str(cy_str)
-                    out.push_str(dot_tail)
-                }
-            }
-        }
-        .Smooth => {
-            let radius = scale * 0.45
-            let s_r = fmt_f2(radius)
-            let s_sr = fmt_f2(scale - radius)
-            let s_s2r = fmt_f2(scale - 2.0 * radius)
-            let s_arc_tr = " a ${s_r} ${s_r} 0 0 1 ${s_r} ${s_r}"
-            let s_arc_br = " a ${s_r} ${s_r} 0 0 1 -${s_r} ${s_r}"
-            let s_arc_bl = " a ${s_r} ${s_r} 0 0 1 -${s_r} -${s_r}"
-            let s_arc_tl = " a ${s_r} ${s_r} 0 0 1 ${s_r} -${s_r}"
-            for y in 0..size {
-                let y_pos = padding + y.to_f64() * scale
-                let grow = (y + 1u64) * stride + 1u64
-                for x in 0..size {
-                    let g = grow + x
-                    if active_s[g] == 0u8 { continue }
-                    let top = active_s[g - stride] != 0u8
-                    let right = active_s[g + 1u64] != 0u8
-                    let bottom = active_s[g + stride] != 0u8
-                    let left = active_s[g - 1u64] != 0u8
-                    let x_pos = padding + x.to_f64() * scale
-                    let tl = if top || left { 0.0 } else { radius }
-                    let tr = if top || right { 0.0 } else { radius }
-                    let br = if bottom || right { 0.0 } else { radius }
-                    let bl = if bottom || left { 0.0 } else { radius }
-                    push_rounded_path_b(
-                        mut out, x_pos, y_pos, scale, tl, tr, br, bl,
-                        s_scale, s_r, s_sr, s_s2r, s_arc_tr, s_arc_br, s_arc_bl, s_arc_tl, s_sq_tail,
-                    )
-                }
-            }
-        }
-        .Classy => {
-            let radius = scale * 0.5
-            let s_r = fmt_f2(radius)
-            let s_sr = fmt_f2(scale - radius)
-            let s_arc_br = " a ${s_r} ${s_r} 0 0 1 -${s_r} ${s_r}"
-            let s_arc_tl = " a ${s_r} ${s_r} 0 0 1 ${s_r} -${s_r}"
-            let x_r_coords = format_coord_table(padding + radius, scale, size)
-            let full_sq = " h ${s_scale} v ${s_scale} h -${s_scale} Z "
-            let tl_only = " h ${s_sr} v ${s_scale} h -${s_scale} v -${s_sr}${s_arc_tl} Z "
-            let br_only = " h ${s_scale} v ${s_sr}${s_arc_br} h -${s_sr} v -${s_scale} Z "
-            let tl_br = " h ${s_sr} v ${s_sr}${s_arc_br} h -${s_sr} v -${s_sr}${s_arc_tl} Z "
-            for y in 0..size {
-                let grow = (y + 1u64) * stride + 1u64
-                let y_str = coords[y]
-                for x in 0..size {
-                    let g = grow + x
-                    if active_s[g] == 0u8 { continue }
-                    let top = active_s[g - stride] != 0u8
-                    let right = active_s[g + 1u64] != 0u8
-                    let bottom = active_s[g + stride] != 0u8
-                    let left = active_s[g - 1u64] != 0u8
-                    out.push_bytes(b"M ")
-                    if !(left || right || top || bottom) {
-                        out.push_str(x_r_coords[x])
-                        out.push_byte(' ')
-                        out.push_str(y_str)
-                        out.push_str(tl_br)
-                    } else if !(left || top) {
-                        out.push_str(x_r_coords[x])
-                        out.push_byte(' ')
-                        out.push_str(y_str)
-                        out.push_str(tl_only)
-                    } else if !(right || bottom) {
-                        out.push_str(coords[x])
-                        out.push_byte(' ')
-                        out.push_str(y_str)
-                        out.push_str(br_only)
-                    } else {
-                        out.push_str(coords[x])
-                        out.push_byte(' ')
-                        out.push_str(y_str)
-                        out.push_str(full_sq)
-                    }
-                }
-            }
+    } else {
+        let active = build_active_rows(matrix, geo, logo_shape, padding, scale)
+        let active_s: [u64] = active
+        match config.module_shape {
+            .Square => emit_path_Square(mut out, active_s, size, padding, scale)
+            .Dots => emit_path_Dots(mut out, active_s, size, padding, scale)
+            .Smooth => emit_path_Smooth(mut out, active_s, size, padding, scale)
+            .Classy => emit_path_Classy(mut out, active_s, size, padding, scale)
         }
     }
 
+    out.ensure(mut_base + 2048u64)
     if out.len() > d_start_len {
         if out.byte(out.len() - 1u64) == ' ' {
             out.truncate(out.len() - 1u64)
@@ -644,221 +1384,55 @@ pub fn render_svg(matrix: qr.core.QrMatrix, config: qr.core.VectorRenderConfig) 
         out.truncate(path_start_len)
     }
 
-    // Finder eye frames.
+    // Finder eye frames and dots use relative paths reused for all three corners.
     let far = size.saturating_sub(7u64)
+    let eye_buf = Writer.new(1280u64)
+    push_eye_frame_suffix(mut eye_buf, config.eye_frame_shape, scale)
+    let frame_len = eye_buf.len()
+    push_eye_dot_suffix(mut eye_buf, config.eye_dot_shape, scale)
+    let eye_data_v = Writer.into_vec(move eye_buf)
+    let eye_data: [u8] = eye_data_v
+    let frame_sfx: [u8] = eye_data[0u64..frame_len]
+    let dot_sfx: [u8] = eye_data[frame_len..eye_data.len()]
     let finders: [(u64, u64); 3] = [(0u64, 0u64), (far, 0u64), (0u64, far)]
-    let frame_size = 7.0 * scale
+    let origin_fast = padding >= 0.0 && scale >= 0.0 && padding < 1_000_000_000.0 && padding + far.to_f64() * scale < 1_000_000_000.0
+    let p_c = cents_fast(padding)
+    let f_c = cents_fast(padding + far.to_f64() * scale)
 
     out.push_bytes(b"<path fill-rule=\"evenodd\" d=\"")
-    for finder in finders {
-        let origin_x = padding + finder.0.to_f64() * scale
-        let origin_y = padding + finder.1.to_f64() * scale
-        match config.eye_frame_shape {
-            .Circle => {
-                let cx = origin_x + frame_size / 2.0
-                let cy = origin_y + frame_size / 2.0
-                push_circle_b(mut out, cx, cy, frame_size / 2.0)
-                push_circle_b(mut out, cx, cy, frame_size / 2.0 - scale)
-            }
-            .Rounded => {
-                let r = scale * 1.8
-                let ir = scale * 0.8
-                let st = frame_size - 2.0 * r
-                let ist = (frame_size - 2.0 * scale) - 2.0 * ir
-                out.push_bytes(b"M ")
-                push_f2(mut out, origin_x + r)
-                out.push_byte(' ')
-                push_f2(mut out, origin_y)
-                out.push_bytes(b" h ")
-                push_f2(mut out, st)
-                out.push_bytes(b" a ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" 0 0 1 ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" v ")
-                push_f2(mut out, st)
-                out.push_bytes(b" a ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" 0 0 1 -")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" h -")
-                push_f2(mut out, st)
-                out.push_bytes(b" a ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" 0 0 1 -")
-                push_f2(mut out, r)
-                out.push_bytes(b" -")
-                push_f2(mut out, r)
-                out.push_bytes(b" v -")
-                push_f2(mut out, st)
-                out.push_bytes(b" a ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" 0 0 1 ")
-                push_f2(mut out, r)
-                out.push_bytes(b" -")
-                push_f2(mut out, r)
-                out.push_bytes(b" Z M ")
-                push_f2(mut out, origin_x + scale + ir)
-                out.push_byte(' ')
-                push_f2(mut out, origin_y + scale)
-                out.push_bytes(b" h ")
-                push_f2(mut out, ist)
-                out.push_bytes(b" a ")
-                push_f2(mut out, ir)
-                out.push_byte(' ')
-                push_f2(mut out, ir)
-                out.push_bytes(b" 0 0 1 ")
-                push_f2(mut out, ir)
-                out.push_byte(' ')
-                push_f2(mut out, ir)
-                out.push_bytes(b" v ")
-                push_f2(mut out, ist)
-                out.push_bytes(b" a ")
-                push_f2(mut out, ir)
-                out.push_byte(' ')
-                push_f2(mut out, ir)
-                out.push_bytes(b" 0 0 1 -")
-                push_f2(mut out, ir)
-                out.push_byte(' ')
-                push_f2(mut out, ir)
-                out.push_bytes(b" h -")
-                push_f2(mut out, ist)
-                out.push_bytes(b" a ")
-                push_f2(mut out, ir)
-                out.push_byte(' ')
-                push_f2(mut out, ir)
-                out.push_bytes(b" 0 0 1 -")
-                push_f2(mut out, ir)
-                out.push_bytes(b" -")
-                push_f2(mut out, ir)
-                out.push_bytes(b" v -")
-                push_f2(mut out, ist)
-                out.push_bytes(b" a ")
-                push_f2(mut out, ir)
-                out.push_byte(' ')
-                push_f2(mut out, ir)
-                out.push_bytes(b" 0 0 1 ")
-                push_f2(mut out, ir)
-                out.push_bytes(b" -")
-                push_f2(mut out, ir)
-                out.push_bytes(b" Z ")
-            }
-            .Square => {
-                let inner_size = frame_size - 2.0 * scale
-                out.push_bytes(b"M ")
-                push_f2(mut out, origin_x)
-                out.push_byte(' ')
-                push_f2(mut out, origin_y)
-                out.push_bytes(b" h ")
-                push_f2(mut out, frame_size)
-                out.push_bytes(b" v ")
-                push_f2(mut out, frame_size)
-                out.push_bytes(b" h -")
-                push_f2(mut out, frame_size)
-                out.push_bytes(b" Z M ")
-                push_f2(mut out, origin_x + scale)
-                out.push_byte(' ')
-                push_f2(mut out, origin_y + scale)
-                out.push_bytes(b" h ")
-                push_f2(mut out, inner_size)
-                out.push_bytes(b" v ")
-                push_f2(mut out, inner_size)
-                out.push_bytes(b" h -")
-                push_f2(mut out, inner_size)
-                out.push_bytes(b" Z ")
-            }
+    for fi in 0..3u64 {
+        let finder = finders[fi]
+        out.push_bytes(b"M ")
+        if origin_fast {
+            push_cents(mut out, if finder.0 == 0u64 { p_c } else { f_c })
+            out.push_byte(' ')
+            push_cents(mut out, if finder.1 == 0u64 { p_c } else { f_c })
+        } else {
+            push_f2(mut out, padding + finder.0.to_f64() * scale)
+            out.push_byte(' ')
+            push_f2(mut out, padding + finder.1.to_f64() * scale)
         }
+        out.push_bytes(frame_sfx)
     }
     if out.byte(out.len() - 1u64) == ' ' { out.truncate(out.len() - 1u64) }
     out.push_bytes(b"\" fill=\"")
     out.push_str(eye_fill)
     out.push_bytes(b"\"/>")
 
-    // Finder eye dots.
     out.push_bytes(b"<path d=\"")
-    let dot_size = 3.0 * scale
-    for finder in finders {
-        let dot_x = padding + finder.0.to_f64() * scale + 2.0 * scale
-        let dot_y = padding + finder.1.to_f64() * scale + 2.0 * scale
-        match config.eye_dot_shape {
-            .Circle => {
-                push_circle_b(mut out, dot_x + dot_size / 2.0, dot_y + dot_size / 2.0, dot_size / 2.0)
-            }
-            .Rounded => {
-                let r = scale * 0.9
-                let st = dot_size - 2.0 * r
-                out.push_bytes(b"M ")
-                push_f2(mut out, dot_x + r)
-                out.push_byte(' ')
-                push_f2(mut out, dot_y)
-                out.push_bytes(b" h ")
-                push_f2(mut out, st)
-                out.push_bytes(b" a ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" 0 0 1 ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" v ")
-                push_f2(mut out, st)
-                out.push_bytes(b" a ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" 0 0 1 -")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" h -")
-                push_f2(mut out, st)
-                out.push_bytes(b" a ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" 0 0 1 -")
-                push_f2(mut out, r)
-                out.push_bytes(b" -")
-                push_f2(mut out, r)
-                out.push_bytes(b" v -")
-                push_f2(mut out, st)
-                out.push_bytes(b" a ")
-                push_f2(mut out, r)
-                out.push_byte(' ')
-                push_f2(mut out, r)
-                out.push_bytes(b" 0 0 1 ")
-                push_f2(mut out, r)
-                out.push_bytes(b" -")
-                push_f2(mut out, r)
-                out.push_bytes(b" Z ")
-            }
-            .Square => {
-                out.push_bytes(b"M ")
-                push_f2(mut out, dot_x)
-                out.push_byte(' ')
-                push_f2(mut out, dot_y)
-                out.push_bytes(b" h ")
-                push_f2(mut out, dot_size)
-                out.push_bytes(b" v ")
-                push_f2(mut out, dot_size)
-                out.push_bytes(b" h -")
-                push_f2(mut out, dot_size)
-                out.push_bytes(b" Z ")
-            }
+    for fi in 0..3u64 {
+        let finder = finders[fi]
+        out.push_bytes(b"M ")
+        if origin_fast {
+            push_cents(mut out, if finder.0 == 0u64 { p_c } else { f_c })
+            out.push_byte(' ')
+            push_cents(mut out, if finder.1 == 0u64 { p_c } else { f_c })
+        } else {
+            push_f2(mut out, padding + finder.0.to_f64() * scale)
+            out.push_byte(' ')
+            push_f2(mut out, padding + finder.1.to_f64() * scale)
         }
+        out.push_bytes(dot_sfx)
     }
     if out.byte(out.len() - 1u64) == ' ' { out.truncate(out.len() - 1u64) }
     out.push_bytes(b"\" fill=\"")
@@ -958,5 +1532,5 @@ pub fn render_svg(matrix: qr.core.QrMatrix, config: qr.core.VectorRenderConfig) 
     }
 
     out.push_bytes(b"</svg>")
-    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "" }
+    Writer.into_str(move out) catch { std.Malformed { .. } => "" }
 }
